@@ -268,12 +268,13 @@ void StratumClient::handle(const std::string& line) {
         log(ok ? "stratum: suggest_difficulty accepted" : "stratum: suggest_difficulty: " + err);
     }
 }
-void StratumClient::submit(const Job& job, const std::string& en2, const std::string& ntime, const std::string& nonce, const std::string& x0Hex, const std::string& hpoi) {
+void StratumClient::submit(const Job& job, const std::string& en2, const std::string& ntime, const std::string& nonce, const std::string& x0Hex, const std::string& hpoi, const std::string& rHex) {
     // A share is only valid on the connection whose job (and extranonce1) produced it. Shares found
     // while reconnecting, or for a job from the previous connection, are discarded instead of being
     // sent (they would be rejected and can count towards the pool's invalid-share ban).
     int id = nextId_++;
     json r = {{"id", id}, {"method", "mining.submit"}, {"params", {{"worker", wallet_}, {"job_id", job.id}, {"extranonce2", en2}, {"ntime", ntime}, {"nonce", nonce}, {"x0_hex", x0Hex}, {"hashpoi_hex", hpoi}}}};
+    if (!rHex.empty()) r["params"]["r_hex"] = rHex;    // Fork-M (protocol v1.2): leaves commitment of the attempt
     std::string line = r.dump();
     // Teardown/reconnect cannot slip between validation and the actual write.
     // A connection token also catches pools that reuse job ids after reconnect.

@@ -66,7 +66,26 @@ if [[ -z $MODEL_PATH ]]; then
 fi
 [[ -s $MODEL_PATH ]] || { echo "[supr-meow-vela] no model — set MODEL_URL or MODEL_PATH in the flight sheet's extra config"; exit 1; }
 echo "${MODEL_SHA256}  ${MODEL_PATH}" | sha256sum -c - || { echo "[supr-meow-vela] CHECKSUM MISMATCH — refusing to mine"; exit 1; }
+# ---- Fork-M model: sd-turbo-int.vir (1.2 GB) — REQUIRED from Vela mainnet height 15,000 (payload v4, 2026-11-28) -------
+# Same cache dir as the v2 model. Missing/corrupt: the miner still mines v2 jobs but stops at the fork (warning below).
+VIR_URL="${VIR_URL:-https://vela.suprnova.cc/dl/sd-turbo-int.vir}"
+VIR_SHA256="${VIR_SHA256:-80c548386b613378cd6377319e28c38e8881487551ea6606611ed189381ddf17}"
+if [[ -z ${VIR_PATH:-} ]]; then
+  VIR_PATH="$MODEL_DIR/$(basename "${VIR_URL%%\?*}")"
+  if [[ ! -s $VIR_PATH ]]; then
+    echo "[supr-meow-vela] downloading the Fork-M model (1.2 GB, one time): $VIR_URL"
+    if curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 -sS -o "$VIR_PATH.part" "$VIR_URL" && [[ -s $VIR_PATH.part ]] && \
+        echo "${VIR_SHA256}  ${VIR_PATH}.part" | sha256sum -c -; then mv "$VIR_PATH.part" "$VIR_PATH"; else rm -f "$VIR_PATH.part"; fi
+  fi
+fi
+if [[ -s ${VIR_PATH:-} ]] && echo "${VIR_SHA256}  ${VIR_PATH}" | sha256sum -c - >/dev/null 2>&1; then
+  VIR_ARGS=( --vir "$VIR_PATH" )
+else
+  echo "[supr-meow-vela] WARNING: Fork-M model missing or corrupt — mining STOPS at Vela height 15,000 until it is present (VIR_URL / VIR_PATH)"
+  VIR_ARGS=( --no-vir )
+fi
 args=( -o "$POOL_URL" -u "$WALLET" -p "${PASSWORD:-x}" --model "$MODEL_PATH" )
+args+=( "${VIR_ARGS[@]}" )
 [[ -n $BATCH        ]] && args+=( --batch "$BATCH" )
 [[ -n $LANES        ]] && args+=( --lanes "$LANES" )
 [[ -n $DEVICES      ]] && args+=( --devices "$DEVICES" )

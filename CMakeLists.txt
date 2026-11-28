@@ -44,6 +44,20 @@ else()
   # NVML is dlopen'ed at runtime (device.cpp); link libdl where it is a separate library.
   target_link_libraries(supr-meow-vela PRIVATE ${CMAKE_DL_LIBS})
 endif()
+# Fork-M / zkml-lite v4 (Vela mainnet height 15,000): the leaf digests and proofs come from the node's own PoI engine,
+# built as libvelapoi in the Vela Core tree (cmake -DBUILD_ZKML_LITE=ON -DBUILD_ZKML_LITE_CUDA=ON, target velapoi).
+# Point MEOW_VELAPOI_DIR at that source tree (headers under src/) and MEOW_VELAPOI_LIB at its libvelapoi.so; the
+# library is shipped in lib/ next to the binary (RPATH $ORIGIN/lib). Without it the miner only mines v2 jobs.
+set(MEOW_VELAPOI_DIR "" CACHE PATH "Vela Core source tree providing src/zkml_lite/velapoi.h")
+set(MEOW_VELAPOI_LIB "" CACHE FILEPATH "libvelapoi.so built from that tree")
+if(MEOW_VELAPOI_DIR AND MEOW_VELAPOI_LIB)
+  target_compile_definitions(supr-meow-vela PRIVATE MEOW_HAVE_VELAPOI=1)
+  target_include_directories(supr-meow-vela PRIVATE ${MEOW_VELAPOI_DIR}/src)
+  target_link_libraries(supr-meow-vela PRIVATE ${MEOW_VELAPOI_LIB})
+  message(STATUS "Fork-M engine: ${MEOW_VELAPOI_LIB}")
+else()
+  message(STATUS "Fork-M engine: NOT linked (set MEOW_VELAPOI_DIR and MEOW_VELAPOI_LIB)")
+endif()
 if(OPENSSL_FOUND)
   target_compile_definitions(supr-meow-vela PRIVATE MEOW_HAVE_OPENSSL=1)
   target_link_libraries(supr-meow-vela PRIVATE OpenSSL::SSL OpenSSL::Crypto)

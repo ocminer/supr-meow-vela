@@ -11,7 +11,9 @@
 # usage: scripts/build-linux-portable.sh <work-dir> [build-dir]
 #   work-dir   toolchain + OpenSSL cache (about 1 GB, reused between runs)
 #   build-dir  CMake build directory (default <work-dir>/build)
-# Then: BUILD_DIR=<build-dir> scripts/package.sh
+#   VELA_SRC   (env, 2026-11-28) Vela Core 0.3.1 source tree with src/zkml_lite/velapoi.h: the Fork-M engine
+#              libvelapoi.so is built with the same toolchain into <work-dir>/vela-build/lib and linked (height 15,000).
+# Then: BUILD_DIR=<build-dir> VELAPOI_LIB=<work-dir>/vela-build/lib/libvelapoi.so scripts/package.sh
 set -euo pipefail
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 W="$(mkdir -p "$1" && cd "$1" && pwd)"; B="${2:-$W/build}"
@@ -23,7 +25,7 @@ if [[ ! -x $T-g++ ]]; then
   [[ -x $W/micromamba ]] || { curl -fsSL -o "$W/micromamba" \
     https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-linux-64; chmod +x "$W/micromamba"; }
   MAMBA_ROOT_PREFIX="$W/mamba" "$W/micromamba" create -y -q -p "$ENV" -c conda-forge \
-    "gxx_linux-64=13" "gcc_linux-64=13" "sysroot_linux-64=2.17" cmake ninja make perl patchelf
+    "gxx_linux-64=13" "gcc_linux-64=13" "sysroot_linux-64=2.17" cmake ninja make perl patchelf libboost-headers libevent pkg-config
   rm -rf "$W/mamba/pkgs"
 fi
 # conda's GCC specs add "-rpath <env>/lib" to every link; the release must not
@@ -44,9 +46,29 @@ if [[ ! -f $OSSL/lib/libssl.a ]]; then
     && make -j"$(nproc)" build_libs && make install_dev DESTDIR="$W/openssl-$OSSL_VER-stage" ) > "$W/openssl-build.log" 2>&1
 fi
 
+# Fork-M engine (Vela mainnet height 15,000): build libvelapoi.so from the Vela Core tree with the SAME portable
+# toolchain (glibc 2.17 sysroot, static libstdc++), so the shipped library runs wherever the miner runs.
+VELAPOI_ARGS=()
+if [[ -n ${VELA_SRC:-} ]]; then
+  VB="$W/vela-build"
+  cmake -S "$VELA_SRC" -B "$VB" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=$T-gcc -DCMAKE_CXX_COMPILER=$T-g++ \
+    -DCMAKE_CUDA_COMPILER="$CUDA/bin/nvcc" -DCMAKE_CUDA_HOST_COMPILER=$T-g++ -DCUDAToolkit_ROOT="$CUDA" \
+    '-DCMAKE_CUDA_ARCHITECTURES=80;86;89;90;100;120' -DCMAKE_PREFIX_PATH="$ENV" -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DENABLE_WALLET=OFF -DBUILD_DAEMON=OFF -DBUILD_CLI=OFF -DBUILD_UTIL=OFF -DBUILD_TX=OFF -DBUILD_TESTS=OFF -DBUILD_GUI=OFF \
+    -DBUILD_BENCH=OFF -DBUILD_FUZZ_BINARY=OFF -DENABLE_IPC=OFF -DBUILD_ZKML_LITE=ON -DBUILD_ZKML_LITE_CUDA=ON \
+    "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-rpath-link,$ENV/lib -Wl,--allow-shlib-undefined -static-libstdc++ -static-libgcc"
+  TMPDIR="$VB" cmake --build "$VB" --target velapoi -j"$(nproc)"
+  patchelf --remove-rpath "$VB/lib/libvelapoi.so"
+  patchelf --force-rpath --set-rpath '$ORIGIN' "$VB/lib/libvelapoi.so"
+  vneed=$(objdump -T "$VB/lib/libvelapoi.so" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+  echo "libvelapoi.so requires up to $vneed"
+  VELAPOI_ARGS=( -DMEOW_VELAPOI_DIR="$VELA_SRC" -DMEOW_VELAPOI_LIB="$VB/lib/libvelapoi.so" )
+fi
+
 # rpath-link + allow-shlib-undefined: libcudart/libcublasLt resolve their own
 # libstdc++/libgcc_s/glibc symbols on the target system at run time.
-cmake -S "$SRC" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+cmake -S "$SRC" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release "${VELAPOI_ARGS[@]}" \
   -DCMAKE_C_COMPILER=$T-gcc -DCMAKE_CXX_COMPILER=$T-g++ \
   -DCMAKE_CUDA_COMPILER="$CUDA/bin/nvcc" -DCMAKE_CUDA_HOST_COMPILER=$T-g++ -DCUDAToolkit_ROOT="$CUDA" \
   '-DCMAKE_CUDA_ARCHITECTURES=80;86;89;90;100;120' \

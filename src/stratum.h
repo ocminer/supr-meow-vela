@@ -43,7 +43,7 @@ public:
     std::string extranonce1Hex() const { std::lock_guard<std::mutex> l(mu_); return extranonce1_; }
     std::string modelHash() const { std::lock_guard<std::mutex> l(mu_); return modelHash_; }
     /** Submit a share; result delivered asynchronously via stats + log. */
-    void submit(const Job& job, const std::string& extranonce2Hex, const std::string& ntimeHex, const std::string& nonceHex, const std::string& x0Hex, const std::string& hashpoiHex);
+    void submit(const Job& job, const std::string& extranonce2Hex, const std::string& ntimeHex, const std::string& nonceHex, const std::string& x0Hex, const std::string& hashpoiHex, const std::string& rHex = std::string());   // rHex: Fork-M leaves commitment (poi_version >= 3)
     void suggestDifficulty(double d);
     StratumStats stats;
     std::function<void(const std::string&)> log = [](const std::string&) {};

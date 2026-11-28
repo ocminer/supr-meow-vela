@@ -4,7 +4,7 @@ Use v0.1.11 or later for the installation and monitoring fixes. The package
 requires an NVIDIA GPU supported by the miner, a CUDA 13 compatible driver
 (R580 or newer), and an Ubuntu 20.04 or newer HiveOS image. Allow about **3 GB
 of free space on the root filesystem** for the download, extracted runtime
-and the 1.2 GB model. The model itself needs about 1.3 GB free at its cache path.
+and the 1.2 GB model. The model itself needs about 1.3 GB free at its cache path — since 0.2.0 twice that: the Fork-M model `sd-turbo-int.vir` (1.2 GB, required from Vela height 15,000) is cached next to it.
 
 ## Flight sheet
 

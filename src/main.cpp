@@ -1,4 +1,5 @@
 // supr-meow-vela — Vela (PoI v2 / sd-turbo-int) GPU miner and verify-server.
+#include "virpoi.h"
 #include "common.h"
 #include "poisd.h"
 #include "sha256.h"
@@ -24,7 +25,7 @@
 
 using namespace meow;
 using json = nlohmann::json;
-static const char* VERSION_STR = "0.1.10";
+static const char* VERSION_STR = "0.2.0";
 static std::atomic<bool> g_stop{false};
 static std::atomic<bool> g_minerFailed{false};
 static std::mutex g_logmu;
@@ -38,7 +39,10 @@ struct Opts {
     std::vector<int> devices; int batch = 4; int lanes = 2; bool tls = false; bool graph = true;
     bool fusedAttn = true; bool testAttn = false; int gemmMaxK = 1536; bool fusedLoader = true; bool gnFuse = false; bool check = false, bench = false, verifyServer = false; int benchIters = 20; int port = 9010; size_t memMB = 0; size_t scoreMB = 256;
     std::string seedHex, headerHex, tokensStr, x0Out, statsFile; double suggestDiff = 0; int threads = 4;
+    // Fork-M / zkml-lite v4 (Vela mainnet from height 15,000): VIR model for the node-engine lane (libvelapoi)
+    std::string vir = "sd-turbo-int.vir"; int virLanes = 1; bool noVir = false;
 };
+static meow::VirModel g_vir;   // Fork-M engine (shared by all lanes and the verify-server)
 static void usage() {
     std::cout << "supr-meow-vela " << VERSION_STR << " — Vela PoI v2 GPU miner\n"
         "  -o, --url HOST:PORT      stratum endpoint (e.g. vela.suprnova.cc:7601)\n"
@@ -46,6 +50,9 @@ static void usage() {
         "  -p, --pass X             password (ignored by the pool)\n"
         "      --tls                TLS (port 7604)\n"
         "      --model FILE         sd-turbo-int.poisd (default ./sd-turbo-int.poisd)\n"
+        "      --vir FILE           Fork-M model sd-turbo-int.vir (default ./sd-turbo-int.vir; required from height 15,000)\n"
+        "      --vir-lanes N        Fork-M attempts in flight per GPU (default 1)\n"
+        "      --no-vir             do not load the Fork-M model (v2 jobs only)\n"
         "      --devices 0,1        CUDA devices (default all)\n"
         "      --batch N            inferences per lane step (default 4)\n"
         "      --lanes N            lanes (streams) per GPU (default 2)\n"
@@ -66,6 +73,7 @@ static Opts parse(int argc, char** argv) {
         std::string a = argv[i]; auto next = [&]() -> std::string { if (i + 1 >= argc) throw std::runtime_error("missing value for " + a); return argv[++i]; };
         if (a == "-o" || a == "--url") o.url = next(); else if (a == "-u" || a == "--user") o.wallet = next(); else if (a == "-p" || a == "--pass") o.password = next();
         else if (a == "--tls") o.tls = true; else if (a == "--model") o.model = next(); else if (a == "--devices") o.devices = parseInts(next());
+        else if (a == "--vir") o.vir = next(); else if (a == "--vir-lanes") o.virLanes = std::stoi(next()); else if (a == "--no-vir") o.noVir = true;
         else if (a == "--stats-file") o.statsFile = next();
         else if (a == "--batch") o.batch = std::stoi(next()); else if (a == "--lanes") o.lanes = std::stoi(next()); else if (a == "--mem") o.memMB = std::stoul(next());
         else if (a == "--score-mb") o.scoreMB = std::stoul(next()); else if (a == "--suggest-diff") o.suggestDiff = std::stod(next()); else if (a == "--no-graph") o.graph = false; else if (a == "--attn-cublas") o.fusedAttn = false; else if (a == "--test-attn") o.testAttn = true; else if (a == "--gemm-maxk") o.gemmMaxK = std::stoi(next()); else if (a == "--no-fused-loader") o.fusedLoader = false; else if (a == "--gn-fuse") o.gnFuse = true;
@@ -167,10 +175,10 @@ static int runBench(const Opts& o, const Poisd& model, const std::vector<int>& d
 
 // ------------------------------------------------------------------ verify server
 static int runVerifyServer(const Opts& o, const Poisd& model, const std::vector<int>& devs) {
-    struct Slot { std::unique_ptr<DevModel> dm; std::unique_ptr<Engine> eng; std::mutex mu; };
+    struct Slot { std::unique_ptr<DevModel> dm; std::unique_ptr<Engine> eng; std::mutex mu; int dev = 0; };
     std::vector<std::unique_ptr<Slot>> slots;
     for (int dev : devs) {
-        auto s = std::make_unique<Slot>(); s->dm = std::make_unique<DevModel>(); s->dm->load(dev, model);
+        auto s = std::make_unique<Slot>(); s->dev = dev; s->dm = std::make_unique<DevModel>(); s->dm->load(dev, model);
         EngineConfig cfg; cfg.batch = 1; cfg.graph = o.graph; cfg.fusedAttention = o.fusedAttn; cfg.customGemmMaxK = o.gemmMaxK; cfg.fusedLoader = o.fusedLoader; cfg.gnFuse = o.gnFuse; cfg.scoreBytes = o.scoreMB << 20; if (o.memMB) cfg.arenaBytes = o.memMB << 20;
         s->eng = std::make_unique<Engine>(*s->dm, cfg); s->eng->setPrompt({320, 736, 3240});
         std::vector<uint8_t> seed(32, 1), x0(32768); s->eng->run(seed.data(), x0.data());
@@ -178,10 +186,37 @@ static int runVerifyServer(const Opts& o, const Poisd& model, const std::vector<
         logln("verify-server: GPU " + std::to_string(dev) + " ready (" + std::to_string(s ? 0 : slots.back()->eng->lastMs) + ")");
     }
     std::string mh = model.model_hash_natural(); auto mhU = model.model_hash_uint256();
-    std::atomic<size_t> rr{0}; std::atomic<uint64_t> nreq{0}, nvalid{0};
+    std::atomic<size_t> rr{0}; std::atomic<uint64_t> nreq{0}, nvalid{0}, nprove{0};
     Httpd srv(o.host, o.port, [&](const HttpRequest& r) -> HttpResponse {
         HttpResponse resp;
-        if (r.method == "GET" && r.path == "/health") { resp.body = json{{"status", "ok"}, {"engine", "supr-meow-vela"}, {"version", VERSION_STR}, {"model_hash", mh}, {"gpus", slots.size()}, {"requests", nreq.load()}, {"valid", nvalid.load()}}.dump(); return resp; }
+        if (r.method == "GET" && r.path == "/health") {
+            json h = {{"status", "ok"}, {"engine", "supr-meow-vela"}, {"version", VERSION_STR}, {"model_hash", mh}, {"gpus", slots.size()}, {"requests", nreq.load()}, {"valid", nvalid.load()},
+                      {"poi_versions", g_vir.loaded() ? json::array({2, 3, 4}) : json::array({2})}, {"forkm_model_hash", g_vir.loaded() ? json(g_vir.hashHex()) : json(nullptr)}, {"proofs", nprove.load()}};
+            resp.body = h.dump(); return resp;
+        }
+        // Fork-M / zkml-lite v4: full attempt with leaves + q=2 proof for a block candidate (pool-side prover)
+        if (r.method == "POST" && r.path == "/prove") {
+            json q; try { q = json::parse(r.body); } catch (...) { resp.status = 400; resp.body = "{\"detail\":\"bad json\"}"; return resp; }
+            if (!g_vir.loaded()) { resp.status = 503; resp.body = "{\"detail\":\"this verifier has no Fork-M model\"}"; return resp; }
+            std::string hh = q.value("header80_hex", ""), mhq = q.value("model_hash_hex", ""); for (auto& c : mhq) c = char(tolower(c));
+            std::vector<int> tokens; for (auto& t : q.value("prompt_tokens", json::array())) tokens.push_back(t.get<int>());
+            unsigned queries = q.value("queries", 2u); bool bounded = q.value("mode", std::string("legacy")) == "bounded";
+            std::vector<uint8_t> header; try { header = unhex(hh); } catch (...) { resp.status = 400; resp.body = "{\"detail\":\"bad hex\"}"; return resp; }
+            if (header.size() != 80 || tokens.empty() || tokens.size() > 75 || queries > 64) { resp.status = 400; resp.body = "{\"detail\":\"header80_hex (80 bytes), prompt_tokens (1-75) and queries (0-64) required\"}"; return resp; }
+            if (!mhq.empty() && mhq != g_vir.hashHex()) { resp.status = 409; resp.body = json{{"detail", "model_mismatch"}, {"model_hash", g_vir.hashHex()}}.dump(); return resp; }
+            auto t0 = std::chrono::steady_clock::now();
+            auto seed = g_vir.seed(header.data());
+            VirProof out; std::string err; bool ok;
+            { Slot& s = *slots[rr++ % slots.size()]; std::lock_guard<std::mutex> l(s.mu); ok = g_vir.prove(s.dev, seed, tokens, queries, bounded, out, err); }
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (!ok) { resp.status = 500; resp.body = json{{"detail", err}}.dump(); logln("prove FAILED " + err); return resp; }
+            nprove++;
+            resp.body = json{{"model_hash", g_vir.hashHex()}, {"model_id", 256}, {"x0_hex", hex(out.x0)}, {"r_hex", hex(out.r.data(), 32)}, {"hashpoi_hex", hex(out.hashpoi.data(), 32)},
+                             {"leaf_count", out.leaves.size() / 32}, {"leaves_hex", hex(out.leaves)}, {"queries", queries}, {"mode", out.mode}, {"proof_bytes", out.proof.size()},
+                             {"proof_verified", out.verified}, {"proof_hex", hex(out.proof)}, {"elapsed_s", sec}, {"gpu", true}}.dump();
+            logln("prove " + out.mode + " " + std::to_string(out.proof.size()) + " B in " + std::to_string(int(sec * 1000)) + " ms" + (out.verified ? "" : " SELF-VERIFY FAILED: " + err));
+            return resp;
+        }
         if (r.method != "POST" || r.path != "/verify") { resp.status = 404; resp.body = "{\"error\":\"not found\"}"; return resp; }
         json q; try { q = json::parse(r.body); } catch (...) { resp.status = 400; resp.body = "{\"error\":\"bad json\"}"; return resp; }
         auto fail = [&](const char* reason) { resp.body = json{{"valid", false}, {"verify_ms", 0}, {"recomputed_hpoi_ok", false}, {"x0_match", false}, {"reason", reason}}.dump(); return resp; };
@@ -189,6 +224,31 @@ static int runVerifyServer(const Opts& o, const Poisd& model, const std::vector<
         std::string hh = q.value("header80_hex", ""), xh = q.value("x0_hex", ""), ph = q.value("hashpoi_hex", ""), mhq = q.value("model_hash_hex", "");
         std::vector<int> tokens; for (auto& t : q.value("prompt_tokens", json::array())) tokens.push_back(t.get<int>());
         for (auto& c : mhq) c = char(tolower(c));
+        const int pv = q.value("poi_version", 2);
+        if (pv >= 3) {
+            // Fork-M share: recompute x0 AND the leaves commitment R with the node engine
+            if (!g_vir.loaded()) { resp.status = 503; resp.body = json{{"valid", false}, {"reason", "forkm_not_available"}, {"detail", "this verifier has no Fork-M model"}}.dump(); return resp; }
+            if (mhq != g_vir.hashHex()) return fail("model_mismatch");
+            std::string rh = q.value("r_hex", "");
+            std::vector<uint8_t> header, x0c, hp, rb;
+            try { header = unhex(hh); x0c = unhex(xh); hp = unhex(ph); if (!rh.empty()) rb = unhex(rh); } catch (...) { resp.status = 400; resp.body = "{\"error\":\"bad hex\"}"; return resp; }
+            if (header.size() != 80) return fail("bad_header_len");
+            if (x0c.size() != g_vir.x0Size()) return fail("bad_x0_len");
+            if (hp.size() != 32 || (!rb.empty() && rb.size() != 32)) return fail("bad_hpoi_len");
+            if (tokens.empty() || tokens.size() > 75) return fail("bad_tokens");
+            auto t0 = std::chrono::steady_clock::now();
+            auto seed = g_vir.seed(header.data());
+            VirAttempt out; std::string err; bool ok;
+            { Slot& s = *slots[rr++ % slots.size()]; std::lock_guard<std::mutex> l(s.mu); ok = g_vir.attempt(s.dev, seed, tokens, out, false, err); }
+            int ms = int(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            if (!ok) { resp.status = 500; resp.body = json{{"detail", err}}.dump(); logln("verify v" + std::to_string(pv) + " ERROR " + err); return resp; }
+            bool x0ok = out.x0 == x0c, rok = rb.empty() || std::memcmp(out.r.data(), rb.data(), 32) == 0, hpok = std::memcmp(out.hashpoi.data(), hp.data(), 32) == 0, valid = x0ok && rok && hpok;
+            if (valid) nvalid++;
+            resp.body = json{{"valid", valid}, {"verify_ms", ms}, {"recomputed_hpoi_ok", hpok}, {"x0_match", x0ok}, {"r_match", rok}, {"poi_version", pv},
+                             {"reason", valid ? json(nullptr) : json(!x0ok ? "x0_mismatch" : !rok ? "r_mismatch" : "hpoi_mismatch")}}.dump();
+            logln(std::string("verify v") + std::to_string(pv) + " " + (valid ? "VALID" : "INVALID") + " " + std::to_string(ms) + " ms " + std::to_string(tokens.size()) + " tokens");
+            return resp;
+        }
         if (mhq != mh) return fail("model_mismatch");
         std::vector<uint8_t> header, x0c, hp;
         try { header = unhex(hh); x0c = unhex(xh); hp = unhex(ph); } catch (...) { resp.status = 400; resp.body = "{\"error\":\"bad hex\"}"; return resp; }
@@ -209,7 +269,7 @@ static int runVerifyServer(const Opts& o, const Poisd& model, const std::vector<
         return resp;
     }, o.threads);
     srv.start();
-    logln("verify-server listening on " + o.host + ":" + std::to_string(o.port) + " (model " + mh.substr(0, 16) + "…, " + std::to_string(slots.size()) + " GPU)");
+    logln("verify-server listening on " + o.host + ":" + std::to_string(o.port) + " (model " + mh.substr(0, 16) + "…, " + std::to_string(slots.size()) + " GPU" + (g_vir.loaded() ? ", Fork-M model " + g_vir.hashHex().substr(0, 16) + "… ready: /verify v2-v4, /prove" : ", NO Fork-M model: v2 only") + ")");
     while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(200));
     srv.stop();
     return 0;
@@ -226,7 +286,10 @@ static double hashDifficulty(const uint8_t* hLE) {
 static void mineLane(const Opts& o, const DevModel& dm, EngineConfig cfg, StratumClient& client, int dev, int lane, uint32_t en2, LaneStats& ls, std::array<uint8_t, 32> modelHashU256, std::string modelHashNat) {
     std::string tag = "GPU " + std::to_string(dev) + " lane " + std::to_string(lane) + ": ";
     try {
-        Engine eng(dm, cfg);
+        // 2026-11-28 Fork-M: the v2 engine is created on the first v2 job and RELEASED as soon as the pool switches to
+        // payload v3/v4 jobs (Vela mainnet height 15,000): its arena takes nearly all free VRAM and the Fork-M lane
+        // (mineLaneVir, node engine) needs a few GB. Lanes of the other kind idle.
+        std::unique_ptr<Engine> engp;
         int B = cfg.batch;
         std::vector<uint8_t> seeds(size_t(B) * 32), x0(size_t(B) * 32768);
         std::vector<std::array<uint8_t, 32>> seedArr(B);
@@ -234,10 +297,19 @@ static void mineLane(const Opts& o, const DevModel& dm, EngineConfig cfg, Stratu
         uint64_t lastGen = 0; Job job; uint8_t tmpl[80]; bool have = false; uint32_t nonce = uint32_t(lane) << 28; std::string en2Hex;
         Job pendJob; std::vector<std::array<uint8_t, 80>> pendHeaders(B); std::vector<std::array<uint8_t, 32>> pendSeeds(B);
         { char b[16]; std::snprintf(b, sizeof(b), "%08x", en2); en2Hex = b; }
-        bool warned = false;
+        bool warned = false, idleLogged = false;
         while (!g_stop) {
             Job j;
             if (!client.currentJob(j)) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
+            if (j.poiVersion >= 3) {
+                if (engp) { engp.reset(); logln(tag + "Fork-M job (payload v" + std::to_string(j.poiVersion) + ") — v2 engine released, this lane idles"); idleLogged = true; }
+                else if (!idleLogged) { logln(tag + "Fork-M job (payload v" + std::to_string(j.poiVersion) + ") — v2 lane idle, the Fork-M lane mines"); idleLogged = true; }
+                have = false; lastGen = 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(200)); continue;
+            }
+            idleLogged = false;
+            if (!engp) engp = std::make_unique<Engine>(dm, cfg);
+            Engine& eng = *engp;
             if (j.generation != lastGen) {
                 if (!j.modelHash.empty() && j.modelHash != modelHashNat) { if (!warned) { logln(tag + "job model_hash " + j.modelHash + " != loaded model " + modelHashNat + " — refusing to mine"); warned = true; } std::this_thread::sleep_for(std::chrono::seconds(5)); continue; }
                 // coinbase + merkle root with our extranonce
@@ -279,6 +351,56 @@ static void mineLane(const Opts& o, const DevModel& dm, EngineConfig cfg, Stratu
         }
     } catch (const std::exception& e) { logln(tag + "FATAL " + e.what()); g_minerFailed = true; g_stop = true; }
 }
+
+// Fork-M lane (payload v3/v4, Vela mainnet from height 15,000): one attempt at a time on the node's own engine
+// (libvelapoi): seed = POI/seed(header80 || VIR model hash), VIR inference with every leaf digest, R, hashPoI =
+// POI/out5(seed || x0 || R); the share carries x0, hashpoi AND R (r_hex). Idles while the pool still issues v2 jobs.
+static void mineLaneVir(const Opts& o, StratumClient& client, int dev, int lane, uint32_t en2, LaneStats& ls) {
+    std::string tag = "GPU " + std::to_string(dev) + " fork-m lane " + std::to_string(lane) + ": ";
+    uint64_t lastGen = 0; Job job; uint8_t tmpl[80]; bool have = false; uint32_t nonce = (uint32_t(lane) + 8u) << 28; std::string en2Hex;
+    { char b[16]; std::snprintf(b, sizeof(b), "%08x", en2); en2Hex = b; }
+    bool warned = false, idleLogged = false; int errors = 0;
+    VirAttempt out;
+    while (!g_stop) {
+        Job j;
+        if (!client.currentJob(j)) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
+        if (j.poiVersion < 3) {
+            if (!idleLogged) { logln(tag + "ready, waiting for Fork-M jobs (pool still issues payload v" + std::to_string(j.poiVersion) + ")"); idleLogged = true; }
+            have = false; lastGen = 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(200)); continue;
+        }
+        idleLogged = false;
+        if (j.generation != lastGen) {
+            if (!j.modelHash.empty() && j.modelHash != g_vir.hashHex()) { if (!warned) { logln(tag + "job model_hash " + j.modelHash + " != loaded Fork-M model " + g_vir.hashHex() + " — refusing to mine"); warned = true; } std::this_thread::sleep_for(std::chrono::seconds(5)); continue; }
+            std::vector<uint8_t> cb = j.coinbase1; auto en1 = unhex(j.extranonce1Hex); cb.insert(cb.end(), en1.begin(), en1.end()); auto e2 = unhex(en2Hex); cb.insert(cb.end(), e2.begin(), e2.end()); cb.insert(cb.end(), j.coinbase2.begin(), j.coinbase2.end());
+            auto root = sha256d(cb.data(), cb.size());
+            for (auto& br : j.branch) { uint8_t buf[64]; std::memcpy(buf, root.data(), 32); std::memcpy(buf + 32, br.data(), 32); root = sha256d(buf, 64); }
+            auto le32 = [](uint8_t* p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; };
+            le32(tmpl, j.version); std::memcpy(tmpl + 4, j.prevHashLE.data(), 32); std::memcpy(tmpl + 36, root.data(), 32); le32(tmpl + 68, j.ntime); le32(tmpl + 72, j.bits);
+            if (j.clean || !have) logln(tag + "Fork-M job " + j.id + " height " + std::to_string(j.height) + " payload v" + std::to_string(j.poiVersion) + " diff " + std::to_string((long long)j.difficulty));
+            job = j; lastGen = j.generation; have = true;
+        }
+        std::array<uint8_t, 80> hdr; std::memcpy(hdr.data(), tmpl, 76); uint32_t n = nonce++; hdr[76] = n; hdr[77] = n >> 8; hdr[78] = n >> 16; hdr[79] = n >> 24;
+        auto seed = g_vir.seed(hdr.data());
+        std::string err;
+        if (!g_vir.attempt(dev, seed, job.promptTokens, out, false, err)) {
+            errors++;
+            logln(tag + "attempt failed: " + err + (errors >= 3 ? " — retrying in 10 s (GPU memory still held by the v2 engine?)" : ""));
+            std::this_thread::sleep_for(std::chrono::seconds(errors >= 3 ? 10 : 2));
+            continue;
+        }
+        errors = 0; ls.inferences += 1;
+        uint8_t h112[112]; std::memcpy(h112, hdr.data(), 80); std::memcpy(h112 + 80, out.hashpoi.data(), 32);
+        auto hash = sha256d(h112, 112);
+        double d = hashDifficulty(hash.data());
+        double best = ls.bestDiff.load(); while (d > best && !ls.bestDiff.compare_exchange_weak(best, d)) {}
+        if (hashMeetsTarget(hash.data(), job.target)) {
+            char nb[16]; std::snprintf(nb, sizeof(nb), "%08x", n);
+            client.submit(job, en2Hex, job.ntimeHex, nb, hex(out.x0), hex(out.hashpoi.data(), 32), hex(out.r.data(), 32));
+            logln(tag + "share found, diff " + std::to_string((long long)d) + " (job " + job.id + ", target " + std::to_string((long long)job.difficulty) + ")");
+        }
+    }
+}
 static int runMiner(const Opts& o, const Poisd& model, const std::vector<int>& devs) {
     if (o.url.empty() || o.wallet.empty()) { usage(); return 1; }
     MinerStatsFile statsFile(o.statsFile);
@@ -306,8 +428,16 @@ static int runMiner(const Opts& o, const Poisd& model, const std::vector<int>& d
             stats.emplace_back(new LaneStats()); uint32_t en2 = (uint32_t(rng()) & 0xffff0000u) | uint32_t(laneId++);
             ths.emplace_back(mineLane, std::cref(o), std::cref(*dm), cfg, std::ref(client), dev, l, en2, std::ref(*stats.back()), mhU, mhN);
         }
+        // Fork-M lanes (height 15,000+): the node engine, one attempt in flight each
+        if (g_vir.loaded()) for (int l = 0; l < o.virLanes; ++l) {
+            stats.emplace_back(new LaneStats()); uint32_t en2 = (uint32_t(rng()) & 0xffff0000u) | uint32_t(laneId++);
+            ths.emplace_back(mineLaneVir, std::cref(o), std::ref(client), dev, l, en2, std::ref(*stats.back()));
+        }
         dms.push_back(std::move(dm));
     }
+    if (g_vir.loaded()) logln("Fork-M engine armed: model " + g_vir.hashHex().substr(0, 16) + "…, " + std::to_string(o.virLanes) + " lane(s) per GPU (used from the first poi_version >= 3 job)");
+    else logln("Fork-M engine NOT available: this miner stops producing shares at Vela height 15,000 (" + std::string(VirModel::available() ? "put sd-turbo-int.vir next to the miner or use --vir" : "binary built without libvelapoi") + ")");
+    const int lanesPerDev = o.lanes + (g_vir.loaded() ? o.virLanes : 0);
     // stats reporter
     uint64_t lastTot = 0; auto lastT = std::chrono::steady_clock::now(); auto start = lastT;
     std::vector<uint64_t> lastDev(devs.size(), 0);
@@ -318,7 +448,7 @@ static int runMiner(const Opts& o, const Poisd& model, const std::vector<int>& d
         uint64_t tot = 0; std::string per; size_t si = 0; double best = 0;
         json devices = json::array();
         for (size_t di = 0; di < devs.size(); ++di) {
-            uint64_t dsum = 0; for (int l = 0; l < o.lanes; ++l, ++si) { dsum += stats[si]->inferences; best = std::max(best, stats[si]->bestDiff.load()); }
+            uint64_t dsum = 0; for (int l = 0; l < lanesPerDev; ++l, ++si) { dsum += stats[si]->inferences; best = std::max(best, stats[si]->bestDiff.load()); }
             double r = (dsum - lastDev[di]) / dt; lastDev[di] = dsum; tot += dsum;
             GpuTelemetry t = gpuTelemetry(devs[di]);
             if (statsFile.enabled()) {
@@ -366,6 +496,12 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     if (!model.load(o.model, err)) { std::cerr << "model: " << err << "\n"; return 1; }
     logln("model " + o.model + ": " + std::to_string(model.entries().size()) + " tensors, hash " + model.model_hash_natural() + " (" + std::to_string(int(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count())) + " ms)");
+    if (!o.noVir) {
+        // Fork-M / zkml-lite v4 (Vela mainnet from height 15,000): the node's engine via libvelapoi
+        std::string e; auto tv = std::chrono::steady_clock::now();
+        if (g_vir.load(o.vir, e)) logln("Fork-M model " + o.vir + ": hash " + g_vir.hashHex() + ", " + std::to_string(g_vir.leafCount()) + " leaves (" + std::to_string(int(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count())) + " ms, " + (VirModel::cuda() ? "CUDA" : "CPU-only") + " engine)");
+        else logln("Fork-M model not loaded: " + e + " — payload v3/v4 jobs (height 15,000+) cannot be mined or verified; put sd-turbo-int.vir next to the miner or pass --vir FILE");
+    }
     try {
         if (o.testAttn) {
             DevModel dm; dm.load(devs[0], model); EngineConfig cfg; cfg.batch = 2; cfg.graph = false; Engine eng(dm, cfg);
