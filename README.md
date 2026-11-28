@@ -59,19 +59,19 @@ can override the expected checksum for an explicitly selected model.
 
 Use the **versioned** `supr-meow-vela-0.1.11.tar.gz` installation URL and the custom miner name **`supr-meow-vela`**. See [flight sheet fields, upgrade steps and troubleshooting](docs/hiveos.md). From 0.1.10 the model cache is `/hive/models/supr-meow-vela`, outside the configuration partition.
 
-## Fork-M / zkml-lite at height 15,000 (version 0.2.0)
+## Fork-M / zkml-lite at height 15,000 (version 0.3.0)
 
 Vela Core 0.3.1 activates Fork-M with the zkml-lite v4 payload at **mainnet height 15,000**. From that
 block a share needs the VIR inference with **every node output digested into 9,415 leaves**, the leaves
-commitment `R` and `hashPoI = POI/out5(seed || x0 || R)`; blocks additionally carry a q=2 proof. Version
-0.2.0 handles the switch by itself: a **Fork-M lane** per GPU idles until the pool sends the first job
-with `poi_version ≥ 3`, then it mines with the node's own PoI engine (`libvelapoi`, built from the Vela
-Core 0.3.1 tree, shipped in `lib/`) while the v2 lanes release their memory. It needs the second model
-file **`sd-turbo-int.vir`** (1.2 GB, SHA-256 `80c548386b613378cd6377319e28c38e8881487551ea6606611ed189381ddf17`,
-<https://vela.suprnova.cc/dl/sd-turbo-int.vir>), which the launchers download next to the v2 model;
-manual starts pass `--vir FILE` (default `./sd-turbo-int.vir`). Expect about 1.1–1.3 s per attempt per
-GPU in this release — the consensus engine is exact but not yet optimised; a faster leaf-exact engine
-follows. Before height 15,000 nothing changes. See [RELEASE-v0.2.0.md](RELEASE-v0.2.0.md).
+commitment `R` and `hashPoI = POI/out5(seed || x0 || R)`; blocks additionally carry a q=2 proof. The miner
+handles the switch by itself: on the first job with `poi_version ≥ 3` every lane changes to the
+**leaf-exact fast engine** — the same fused integer kernels, now also writing the intermediates the fusion
+skipped, with all node outputs hashed on the GPU while the inference runs. It is bit-identical to the node
+engine (checked at start-up against `libvelapoi`, shipped in `lib/`) and runs at roughly 60 % of the v2
+attempt rate. It needs the second model file **`sd-turbo-int.vir`** (1.2 GB, SHA-256
+`80c548386b613378cd6377319e28c38e8881487551ea6606611ed189381ddf17`, <https://vela.suprnova.cc/dl/sd-turbo-int.vir>),
+which the launchers download next to the v2 model; manual starts pass `--vir FILE` (default
+`./sd-turbo-int.vir`). Before height 15,000 nothing changes. See [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md).
 
 ## Usage
 ```

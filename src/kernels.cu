@@ -70,7 +70,7 @@ __device__ __forceinline__ void gnacc_flush(GnAccSm& a, GnStat* gs, int b) {
 // 4 consecutive columns per thread (N % 4 == 0, ldc/ldy % 4 == 0): one int4 load per plane, one int4 store.
 template <bool GN>
 __global__ void epilogue_k(const int32_t* __restrict__ Chi, const int32_t* __restrict__ Clo, int M, int N, int ldc, const int4* __restrict__ cst,
-                           const int32_t* __restrict__ e, int32_t* __restrict__ Y, int ldy, const int32_t* R, GnStat* gs, int T) {
+                           const int32_t* __restrict__ e, int32_t* __restrict__ Y, int ldy, const int32_t* R, GnStat* gs, int T, int32_t* __restrict__ Y0) {
     __shared__ GnAccSm acc;
     const int tpr = N >> 2;
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -82,6 +82,7 @@ __global__ void epilogue_k(const int32_t* __restrict__ Chi, const int32_t* __res
         const int er = e[r];
         const int4 h = *reinterpret_cast<const int4*>(Chi + size_t(r) * ldc + n), l = *reinterpret_cast<const int4*>(Clo + size_t(r) * ldc + n);
         y.x = epi1v(h.x, l.x, cst[n], er); y.y = epi1v(h.y, l.y, cst[n + 1], er); y.z = epi1v(h.z, l.z, cst[n + 2], er); y.w = epi1v(h.w, l.w, cst[n + 3], er);
+        if (Y0) *reinterpret_cast<int4*>(Y0 + size_t(r) * ldy + n) = y;
         if (R) { const int4 rr = *reinterpret_cast<const int4*>(R + size_t(r) * ldy + n); y.x = int(sat32(i64(y.x) + rr.x)); y.y = int(sat32(i64(y.y) + rr.y)); y.z = int(sat32(i64(y.z) + rr.z)); y.w = int(sat32(i64(y.w) + rr.w)); }
         *reinterpret_cast<int4*>(Y + size_t(r) * ldy + n) = y;
     }
@@ -348,7 +349,7 @@ template <int R4> __device__ __forceinline__ void quant_row_out_w4_regs(const in
     for (int c = C + lane; c < Kp; c += 32) { h[c] = 0; l[c] = -128; }
 }
 template <int R4>
-__global__ void lnorm_qw_k(const int32_t* __restrict__ X, int M, int C, const int32_t* __restrict__ g, const int32_t* __restrict__ beta, i64 den, int8_t* __restrict__ hi, int8_t* __restrict__ lo, int32_t* __restrict__ e, int Kp) {
+__global__ void lnorm_qw_k(const int32_t* __restrict__ X, int M, int C, const int32_t* __restrict__ g, const int32_t* __restrict__ beta, i64 den, int8_t* __restrict__ hi, int8_t* __restrict__ lo, int32_t* __restrict__ e, int Kp, int32_t* __restrict__ Y0) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
 
     const int lane = threadIdx.x & 31; const size_t row = size_t(blockIdx.x) * 8 + (threadIdx.x >> 5);
@@ -381,6 +382,7 @@ __global__ void lnorm_qw_k(const int32_t* __restrict__ X, int M, int C, const in
         const int gv[4] = {gg.x, gg.y, gg.z, gg.w}, bv[4] = {bb.x, bb.y, bb.z, bb.w};
         #pragma unroll
         for (int k = 0; k < 4; ++k) { i64 d = i64(v[4 * j + k]) - mean; i64 yy = floor_div_i(d * sc * 2 + sd, sd2, inv); v[4 * j + k] = int(sat32(rshr(yy * gv[k], 16) + bv[k])); }
+        if (Y0) *reinterpret_cast<int4*>(Y0 + row * C + c) = make_int4(v[4 * j], v[4 * j + 1], v[4 * j + 2], v[4 * j + 3]);
     }
     quant_row_out_w4_regs<R4>(v, cnt, hi + row * Kp, lo + row * Kp, e + row, C, Kp);
 
@@ -412,6 +414,7 @@ __global__ void lnorm_qw_k(const int32_t* __restrict__ X, int M, int C, const in
         const int gv[4] = {gg.x, gg.y, gg.z, gg.w}, bv[4] = {bb.x, bb.y, bb.z, bb.w};
         #pragma unroll
         for (int k = 0; k < 4; ++k) { i64 d = i64(v[4 * j + k]) - mean; i64 yy = floor_div_i(d * sc * 2 + sd, sd2, inv); v[4 * j + k] = int(sat32(rshr(yy * gv[k], 16) + bv[k])); }
+        if (Y0) *reinterpret_cast<int4*>(Y0 + row * C + c) = make_int4(v[4 * j], v[4 * j + 1], v[4 * j + 2], v[4 * j + 3]);
     }
     quant_row_out_w4<R4>(v, cnt, hi + row * Kp, lo + row * Kp, e + row, C, Kp);
 
@@ -419,7 +422,7 @@ __global__ void lnorm_qw_k(const int32_t* __restrict__ X, int M, int C, const in
 }
 template <int R4>
 __global__ void gn_apply_roww_k(const int32_t* __restrict__ X, size_t M, int T, int C, int groups, const GnStat* __restrict__ gs, const int32_t* __restrict__ g, const int32_t* __restrict__ beta, const int32_t* __restrict__ Lsig,
-                                int32_t* __restrict__ Y, u32* __restrict__ pm, int8_t* __restrict__ hi, int8_t* __restrict__ lo, int32_t* __restrict__ e, int Kp) {
+                                int32_t* __restrict__ Y, u32* __restrict__ pm, int8_t* __restrict__ hi, int8_t* __restrict__ lo, int32_t* __restrict__ e, int Kp, int32_t* __restrict__ Y0) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ >= 1200)
 
     __shared__ GnStat sgs[8][32]; __shared__ unsigned long long sinv[8][32];
@@ -442,6 +445,7 @@ __global__ void gn_apply_roww_k(const int32_t* __restrict__ X, size_t M, int T, 
             i64 d = i64(xv[k]) - st.mean;
             i64 yy = floor_div_i(d * (1LL << (24 - st.e)) * 2 + st.sd, 2 * st.sd, sinv[wrow][gi]);
             i64 y = sat32(rshr(yy * gv[k], 16) + bv[k]);
+            if (Y0) Y0[row * C + c + k] = int(y);
             if (Lsig) y = sat32(rshr(y * lut16i(y, Lsig), 16));
             v[4 * j + k] = int(y); m = max(m, iabs32(int(y)));
         }
@@ -473,6 +477,7 @@ __global__ void gn_apply_roww_k(const int32_t* __restrict__ X, size_t M, int T, 
             i64 d = i64(xv[k]) - st.mean;
             i64 yy = floor_div_i(d * (1LL << (24 - st.e)) * 2 + st.sd, 2 * st.sd, sinv[wrow][gi]);
             i64 y = sat32(rshr(yy * gv[k], 16) + bv[k]);
+            if (Y0) Y0[row * C + c + k] = int(y);
             if (Lsig) y = sat32(rshr(y * lut16i(y, Lsig), 16));
             v[4 * cnt + k] = int(y); m = max(m, iabs32(int(y)));
         }
@@ -535,6 +540,7 @@ __global__ void epilogue_geglu_q_k(const int32_t* __restrict__ Chi, const int32_
 
 // ---------------------------------------------------------------- elementwise
 __global__ void act_k(int32_t* X, size_t n, const int32_t* __restrict__ L) { size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i < n) { i64 x = X[i]; X[i] = int32_t(sat32(rshr(x * lut16i(x, L), 16))); } }
+__global__ void act2_k(int32_t* __restrict__ Y, const int32_t* __restrict__ X, size_t n, const int32_t* __restrict__ L) { size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i < n) { i64 x = X[i]; Y[i] = int32_t(sat32(rshr(x * lut16i(x, L), 16))); } }
 __global__ void geglu_k(int32_t* A, const int32_t* __restrict__ G, size_t n, const int32_t* __restrict__ L) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i >= n) return;
     i64 gg = G[i]; i64 ge = sat32(rshr(gg * lut16i(gg, L), 16));
@@ -729,10 +735,10 @@ void k_quant_rows(cudaStream_t st, const int32_t* X, int M, int K, int ldx, int8
     if (K <= 1280 && K % 4 == 0 && ldx % 4 == 0) WARPDISPATCH(K, quant_rows_w_k, unsigned((Mp + 7) / 8), X, M, K, ldx, hi, lo, e, Kp);
     else quant_rows_k<<<Mp, NT, 0, st>>>(X, M, K, ldx, hi, lo, e, Kp);
 }
-void k_epilogue(cudaStream_t st, const int32_t* Chi, const int32_t* Clo, int M, int N, int ldc, const int4* cst, const int32_t* e, int32_t* Y, int ldy, const int32_t* residual, GnStat* gs, int T) {
+void k_epilogue(cudaStream_t st, const int32_t* Chi, const int32_t* Clo, int M, int N, int ldc, const int4* cst, const int32_t* e, int32_t* Y, int ldy, const int32_t* residual, GnStat* gs, int T, int32_t* Y0) {
     if (N % 4 || ldc % 4 || ldy % 4) throw std::runtime_error("epilogue: N/ld must be multiples of 4");
-    if (gs) { if (N % 32 || (size_t(T) * N) % 1024 || ldy != N) throw std::runtime_error("epilogue GN stats: shape"); epilogue_k<true><<<gridFor(size_t(M) * (N / 4)), NT, 0, st>>>(Chi, Clo, M, N, ldc, cst, e, Y, ldy, residual, gs, T); }
-    else epilogue_k<false><<<gridFor(size_t(M) * (N / 4)), NT, 0, st>>>(Chi, Clo, M, N, ldc, cst, e, Y, ldy, residual, nullptr, 0);
+    if (gs) { if (N % 32 || (size_t(T) * N) % 1024 || ldy != N) throw std::runtime_error("epilogue GN stats: shape"); epilogue_k<true><<<gridFor(size_t(M) * (N / 4)), NT, 0, st>>>(Chi, Clo, M, N, ldc, cst, e, Y, ldy, residual, gs, T, Y0); }
+    else epilogue_k<false><<<gridFor(size_t(M) * (N / 4)), NT, 0, st>>>(Chi, Clo, M, N, ldc, cst, e, Y, ldy, residual, nullptr, 0, Y0);
 }
 void k_gn_init(cudaStream_t st, GnStat* gs, int cnt) { gn_init_k<<<gridFor(cnt), NT, 0, st>>>(gs, cnt); }
 void k_gn_fin1(cudaStream_t st, GnStat* gs, int cnt, i64 n) { gn_fin1_k<<<gridFor(cnt), NT, 0, st>>>(gs, cnt, n); }
@@ -761,6 +767,7 @@ void k_lnorm(cudaStream_t st, const int32_t* X, int M, int C, const i64* g, cons
     lnorm_k<<<M, NT, 0, st>>>(X, C, g, beta, den, Y);
 }
 void k_act(cudaStream_t st, int32_t* X, size_t n, const int32_t* L) { act_k<<<gridFor(n), NT, 0, st>>>(X, n, L); }
+void k_act2(cudaStream_t st, int32_t* Y, const int32_t* X, size_t n, const int32_t* L) { act2_k<<<gridFor(n), NT, 0, st>>>(Y, X, n, L); }
 void k_geglu(cudaStream_t st, int32_t* A, const int32_t* G, size_t n, const int32_t* L) { geglu_k<<<gridFor(n), NT, 0, st>>>(A, G, n, L); }
 void k_add(cudaStream_t st, int32_t* X, const int32_t* Y, size_t n) { add_k<<<gridFor(n), NT, 0, st>>>(X, Y, n); }
 void k_concat(cudaStream_t st, const int32_t* A, int Ca, const int32_t* B, int Cb, int rows, int32_t* out, GnStat* gs, int T) {
@@ -817,15 +824,15 @@ void k_epilogue_geglu_q(cudaStream_t st, const int32_t* Chi, const int32_t* Clo,
     else throw std::runtime_error("epilogue_geglu_q: F too large");
 }
 #define ROWDISPATCH(C, KERN, ...) do { if (C <= 4 * NT) KERN<4><<<__VA_ARGS__; else if (C <= 8 * NT) KERN<8><<<__VA_ARGS__; else if (C <= 12 * NT) KERN<12><<<__VA_ARGS__; else if (C <= 20 * NT) KERN<20><<<__VA_ARGS__; else throw std::runtime_error("row kernel: C too large"); } while (0)
-void k_lnorm_q(cudaStream_t st, const int32_t* X, int M, int C, const int32_t* g, const int32_t* beta, i64 den, int8_t* hi, int8_t* lo, int32_t* e, int Kp) {
+void k_lnorm_q(cudaStream_t st, const int32_t* X, int M, int C, const int32_t* g, const int32_t* beta, i64 den, int8_t* hi, int8_t* lo, int32_t* e, int Kp, int32_t* Y0) {
     if (C > 1280 || C % 4) throw std::runtime_error("lnorm_q: C must be <= 1280 and a multiple of 4");
-    WARPDISPATCH(C, lnorm_qw_k, unsigned((M + 7) / 8), X, M, C, g, beta, den, hi, lo, e, Kp);
+    WARPDISPATCH(C, lnorm_qw_k, unsigned((M + 7) / 8), X, M, C, g, beta, den, hi, lo, e, Kp, Y0);
 }
-void k_gn_apply_row(cudaStream_t st, const int32_t* X, int B, int T, int C, int groups, const GnStat* gs, const int32_t* g, const int32_t* beta, const int32_t* Lsig, int32_t* Y, uint32_t* pm, int8_t* hi, int8_t* lo, int32_t* e, int Kp) {
+void k_gn_apply_row(cudaStream_t st, const int32_t* X, int B, int T, int C, int groups, const GnStat* gs, const int32_t* g, const int32_t* beta, const int32_t* Lsig, int32_t* Y, uint32_t* pm, int8_t* hi, int8_t* lo, int32_t* e, int Kp, int32_t* Y0) {
     size_t M = size_t(B) * T;
     if (C % 4) throw std::runtime_error("gn_apply_row: C % 4");
-    if (C <= 1280) WARPDISPATCH(C, gn_apply_roww_k, unsigned((M + 7) / 8), X, M, T, C, groups, gs, g, beta, Lsig, Y, pm, hi, lo, e, Kp);
-    else if (C <= 2560) gn_apply_roww_k<20><<<unsigned((M + 7) / 8), NT, 0, st>>>(X, M, T, C, groups, gs, g, beta, Lsig, Y, pm, hi, lo, e, Kp);
+    if (C <= 1280) WARPDISPATCH(C, gn_apply_roww_k, unsigned((M + 7) / 8), X, M, T, C, groups, gs, g, beta, Lsig, Y, pm, hi, lo, e, Kp, Y0);
+    else if (C <= 2560) gn_apply_roww_k<20><<<unsigned((M + 7) / 8), NT, 0, st>>>(X, M, T, C, groups, gs, g, beta, Lsig, Y, pm, hi, lo, e, Kp, Y0);
     else throw std::runtime_error("gn_apply_row: C too large");
 }
 }  // namespace meow

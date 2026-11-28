@@ -25,7 +25,7 @@ if [[ ! -x $T-g++ ]]; then
   [[ -x $W/micromamba ]] || { curl -fsSL -o "$W/micromamba" \
     https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-linux-64; chmod +x "$W/micromamba"; }
   MAMBA_ROOT_PREFIX="$W/mamba" "$W/micromamba" create -y -q -p "$ENV" -c conda-forge \
-    "gxx_linux-64=13" "gcc_linux-64=13" "sysroot_linux-64=2.17" cmake ninja make perl patchelf libboost-headers libevent pkg-config
+    "gxx_linux-64=13" "gcc_linux-64=13" "sysroot_linux-64=2.17" cmake ninja make perl patchelf libboost-devel libevent pkg-config
   rm -rf "$W/mamba/pkgs"
 fi
 # conda's GCC specs add "-rpath <env>/lib" to every link; the release must not

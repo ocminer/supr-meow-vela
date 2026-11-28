@@ -3,6 +3,7 @@
 #include "common.h"
 #include <cstring>
 #include <algorithm>
+#include <stdexcept>
 
 namespace meow {
 // ------------------------------------------------------------------ DevModel
@@ -126,12 +127,70 @@ Engine::Engine(const DevModel& dm, const EngineConfig& cfg) : dm_(dm), cfg_(cfg)
     CUDA_CHECK(cudaHostAlloc((void**)&hOut_, 32768 * B, cudaHostAllocDefault));
     CUDA_CHECK(cudaEventCreate(&ev0_));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev1_, cudaEventBlockingSync));
+    // Fork-M leaf mode: per-leaf metadata, the prompt-constant sub-digest buffer (text encoder nodes), slot buffers on demand
+    lg_ = cfg.leafGraph;
+    if (lg_) {
+        if (lg_->nodes() == 0 || lg_->unetStart() == 0) throw std::runtime_error("leaf mode: empty VIR graph");
+        const auto& meta = lg_->leafMeta();
+        dMeta_ = (LeafMeta*)palloc(meta.size() * sizeof(LeafMeta));
+        CUDA_CHECK(cudaMemcpy(dMeta_, meta.data(), meta.size() * sizeof(LeafMeta), cudaMemcpyHostToDevice));
+        promptLeaves_ = lg_->node(lg_->unetStart()).leaf0;
+        subsStride_ = lg_->leafCount() * 64 * 32; leavesStride_ = lg_->leafCount() * 32;
+        promptSubs_ = (uint8_t*)palloc(size_t(promptLeaves_) * 64 * 32);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&hst_, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&evFork_, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&evJoin_, cudaEventDisableTiming));
+    }
+}
+void Engine::ensureLeafBuffers(int slot) {
+    if (!lg_ || subsS_[slot]) return;
+    const int B = cfg_.batch;
+    subsS_[slot] = (uint8_t*)palloc(size_t(B) * subsStride_);
+    leavesS_[slot] = (uint8_t*)palloc(size_t(B) * leavesStride_);
+    CUDA_CHECK(cudaHostAlloc((void**)&hLeavesS_[slot], size_t(B) * leavesStride_, cudaHostAllocDefault));
+}
+void Engine::hashNode(uint16_t op, std::vector<uint32_t> dims, const int32_t* d, size_t sampleStride, size_t ldr, size_t ldc, int B) {
+    if (!lg_) return;
+    if (cur_ >= lg_->nodes()) throw std::runtime_error("leaf plan: more engine outputs than VIR nodes (at " + std::string(virOpName(op)) + ")");
+    const VirNode& n = lg_->node(cur_);
+    if (n.op != op || n.dims != dims) {
+        auto ds = [](const std::vector<uint32_t>& v) { std::string s = "["; for (size_t i = 0; i < v.size(); ++i) { if (i) s += ","; s += std::to_string(v[i]); } return s + "]"; };
+        throw std::runtime_error("leaf plan mismatch at VIR node " + std::to_string(cur_) + ": graph has " + virOpName(n.op) + ds(n.dims) + ", engine produced " + virOpName(op) + ds(dims));
+    }
+    if (!d) throw std::runtime_error("leaf plan: no buffer for VIR node " + std::to_string(cur_));
+    size_t Cc = 1; for (size_t i = 1; i < dims.size(); ++i) Cc *= dims[i];
+    LeafJob j; j.src = d; j.sampleStride = teHash_ ? 0 : sampleStride; j.R = dims[0]; j.Cc = unsigned(Cc); j.ldr = ldr; j.ldc = ldc;
+    j.node = uint32_t(cur_); j.leaf0 = n.leaf0; j.totalSubs = leafTotalSubs(n.count, n.leaves); j.subBase = 0;
+    (void)B;
+    pending_.push_back(j);
+    if (int(pending_.size()) >= LEAF_JOBS_MAX) flushLeaves();
+    ++cur_;
+}
+void Engine::flushLeaves() {
+    if (pending_.empty()) return;
+    LeafJobs jobs; unsigned base = 0;
+    for (size_t i = 0; i < pending_.size(); ++i) { jobs.j[i] = pending_[i]; jobs.j[i].subBase = base; base += (pending_[i].totalSubs + 31u) & ~31u; }   // 32-aligned: a warp never straddles jobs
+    jobs.n = int(pending_.size()); jobs.threadsPerSample = base;
+    CUDA_CHECK(cudaEventRecord(evFork_, st_));
+    CUDA_CHECK(cudaStreamWaitEvent(hst_, evFork_, 0));
+    k_leaf_subs_multi(hst_, jobs, teHash_ ? 1 : cfg_.batch, teHash_ ? promptSubs_ : subsS_[curSlot_], teHash_ ? 0 : subsStride_);
+    CUDA_CHECK(cudaEventRecord(evJoin_, hst_));
+    pendingJoin_ = true;
+    pending_.clear();
+}
+void Engine::joinLeaves() {
+    if (!pendingJoin_) return;
+    CUDA_CHECK(cudaStreamWaitEvent(st_, evJoin_, 0));
+    pendingJoin_ = false;
 }
 Engine::~Engine() {
     cudaStreamSynchronize(st_);
     if (gexec_) cudaGraphExecDestroy(gexec_);
     for (int i = 0; i < 2; ++i) { if (gexecS_[i]) cudaGraphExecDestroy(gexecS_[i]); if (evDone_[i]) cudaEventDestroy(evDone_[i]); }
     if (hSeedsS_[1]) cudaFreeHost(hSeedsS_[1]); if (hOutS_[1]) cudaFreeHost(hOutS_[1]);
+    for (int i = 0; i < 2; ++i) if (hLeavesS_[i]) cudaFreeHost(hLeavesS_[i]);
+    if (hst_) { cudaStreamSynchronize(hst_); cudaStreamDestroy(hst_); }
+    if (evFork_) cudaEventDestroy(evFork_); if (evJoin_) cudaEventDestroy(evJoin_);
     for (void* p : persist_) cudaFree(p);
     if (hSeeds_) cudaFreeHost(hSeeds_); if (hOut_) cudaFreeHost(hOut_);
     if (ev0_) cudaEventDestroy(ev0_); if (ev1_) cudaEventDestroy(ev1_);
@@ -145,23 +204,38 @@ QuantIn Engine::qalloc(int B, int T, int K) {
     q.e = (int32_t*)arena_.alloc(size_t(q.Mp) * 4);
     return q;
 }
-Tensor Engine::linQ(const QuantIn& q, const Lin& L, int32_t* out, const int32_t* residual) {
+Tensor Engine::linQ(const QuantIn& q, const Lin& L, int32_t* out, const int32_t* residual, int32_t* pre) {
     if (q.K != L.K || q.Kp != L.Kp) throw std::runtime_error("linQ: K mismatch " + std::to_string(q.K) + " vs " + std::to_string(L.K));
     int rows = q.rows(), Mp = q.Mp;
     Tensor y; y.B = q.B; y.T = q.T; y.C = L.N; y.d = out ? out : (int32_t*)arena_.alloc(y.n() * 4);
-    if (useHl(L)) { k_gemm_hl(st_, q.hi, q.lo, L.Kp, Mp, rows, L.w, L.Kp, L.Np, L.N, L.Kp, L.cst, q.e, y.d, L.N, residual); return y; }
+    if (useHl(L)) {
+        if (!pre) { k_gemm_hl(st_, q.hi, q.lo, L.Kp, Mp, rows, L.w, L.Kp, L.Np, L.N, L.Kp, L.cst, q.e, y.d, L.N, residual); return y; }
+        ASrc A; A.src = SRC_I8; A.hi = q.hi; A.lo = q.lo; A.ld8 = L.Kp; A.e = q.e;
+        AEpi E; E.epi = EPI_PLAIN; E.Y = y.d; E.ldy = L.N; E.residual = residual; E.Y0 = pre;
+        k_gemm_hl2(st_, A, Mp, rows, L.w, L.Kp, L.Np, L.N, L.Kp, L.cst, E);
+        return y;
+    }
     size_t mk = arena_.mark();
     int32_t* Chi = (int32_t*)arena_.alloc(size_t(2) * Mp * L.Np * 4); int32_t* Clo = Chi + size_t(Mp) * L.Np;
     gemm_.run(st_, q.hi, L.Kp, 0, L.w, L.Kp, 0, Chi, L.Np, 0, 2 * Mp, L.Np, L.Kp);
-    k_epilogue(st_, Chi, Clo, rows, L.N, L.Np, L.cst, q.e, y.d, L.N, residual);
+    k_epilogue(st_, Chi, Clo, rows, L.N, L.Np, L.cst, q.e, y.d, L.N, residual, nullptr, 0, pre);
     arena_.release(mk);
     return y;
 }
 GnStat* Engine::gnAlloc(int B) { GnStat* g = (GnStat*)arena_.alloc(sizeof(GnStat) * B * 32); k_gn_init(st_, g, B * 32); return g; }
 uint32_t* Engine::rowmaxAlloc(int rows) { uint32_t* p = (uint32_t*)arena_.alloc(size_t(rows) * 4); cudaMemsetAsync(p, 0, size_t(rows) * 4, st_); return p; }
-Tensor Engine::linX(const Tensor& x, const Lin& L, int32_t* out, const int32_t* residual, int epi, bool wantRowmax, GnStat* gnOut) {
+Tensor Engine::linX(const Tensor& x, const Lin& L, int32_t* out, const int32_t* residual, int epi, bool wantRowmax, GnStat* gnOut, int32_t** pre) {
+    const size_t sideN = size_t(x.B) * x.T * L.N;
     if (!(cfg_.fusedLoader && x.rowmax && useHl(L) && L.K % 16 == 0)) {
-        if (epi == EPI_GELU) { Tensor y = lin(x, L, out, residual); k_act(st_, y.d, y.n(), dm_.lutPhi32); if (wantRowmax) { QuantIn dummy; (void)dummy; } return y; }
+        if (epi == EPI_GELU) {
+            if (pre && lg_) {    // leaf mode: the GEMM value (VIR GEMM node) and the activation (LUT_ACT node) are separate buffers
+                Tensor p = lin(x, L, nullptr, nullptr); *pre = p.d;
+                Tensor y; y.B = x.B; y.T = x.T; y.C = L.N; y.d = out ? out : (int32_t*)arena_.alloc(y.n() * 4);
+                k_act2(st_, y.d, p.d, y.n(), dm_.lutPhi32); return y;
+            }
+            Tensor y = lin(x, L, out, residual); k_act(st_, y.d, y.n(), dm_.lutPhi32); return y;
+        }
+        if (pre) { *pre = side(sideN); return lin(x, L, out, residual, *pre); }
         return lin(x, L, out, residual);
     }
     int rows = x.B * x.T, Mp = int(align_up(rows, 64));
@@ -170,18 +244,19 @@ Tensor Engine::linX(const Tensor& x, const Lin& L, int32_t* out, const int32_t* 
     if (gnOut && epi == EPI_PLAIN && gnFusable(x.T, L.N)) y.gnst = gnOut;
     ASrc A; A.src = SRC_X32; A.x = x.d; A.ldx = x.C; A.rowmax = x.rowmax; A.K = L.K;
     AEpi E; E.epi = epi; E.Y = y.d; E.ldy = L.N; E.residual = residual; E.Lphi = dm_.lutPhi32; E.rowmax = y.rowmax; E.gnstat = y.gnst; E.gnT = x.T;
+    if (pre) { *pre = side(sideN); E.Y0 = *pre; }
     k_gemm_hl2(st_, A, Mp, rows, L.w, L.Kp, L.Np, L.N, L.Kp, L.cst, E);
     return y;
 }
 bool Engine::useHl(const Lin& L) const { return cfg_.customGemmMaxK > 0 && L.Kp <= cfg_.customGemmMaxK && gemm_hl_supported(64, L.Np, L.Kp); }
-Tensor Engine::lin(const Tensor& x, const Lin& L, int32_t* out, const int32_t* residual) {
+Tensor Engine::lin(const Tensor& x, const Lin& L, int32_t* out, const int32_t* residual, int32_t* pre) {
     if (x.C != L.K) throw std::runtime_error("lin: K mismatch " + std::to_string(x.C) + " vs " + std::to_string(L.K));
     size_t mk = arena_.mark();
     Tensor y; y.B = x.B; y.T = x.T; y.C = L.N; y.d = out ? out : (int32_t*)arena_.alloc(y.n() * 4);
     size_t mk2 = arena_.mark();
     QuantIn q = qalloc(x.B, x.T, x.C);
     k_quant_rows(st_, x.d, q.rows(), L.K, L.K, q.hi, q.lo, q.e, L.Kp);
-    linQ(q, L, y.d, residual);
+    linQ(q, L, y.d, residual, pre);
     arena_.release(mk2); (void)mk;
     return y;
 }
@@ -214,48 +289,53 @@ QuantIn Engine::linQGegluQ(const QuantIn& q, const Lin& L, int F, const Lin* Li)
     arena_.release(mk);
     return out;
 }
-Tensor Engine::gegluX(const QuantIn& q, const Lin& Li, int F) {
+Tensor Engine::gegluX(const QuantIn& q, const Lin& Li, int F, int32_t** a, int32_t** g, int32_t** ge) {
     int rows = q.rows(), Mp = q.Mp;
     Tensor v; v.B = q.B; v.T = q.T; v.C = F; v.d = (int32_t*)arena_.alloc(size_t(Mp) * F * 4); v.rowmax = rowmaxAlloc(rows);
     ASrc A; A.src = SRC_I8; A.hi = q.hi; A.lo = q.lo; A.ld8 = Li.Kp; A.e = q.e;
     AEpi E; E.epi = EPI_GEGLU; E.Y = v.d; E.ldy = F; E.Lphi = dm_.lutPhi32; E.rowmax = v.rowmax;
+    if (a && lg_) { *a = side(size_t(Mp) * F); *g = side(size_t(Mp) * F); *ge = side(size_t(Mp) * F); E.Ya = *a; E.Yg = *g; E.Yge = *ge; }
     k_gemm_hl2(st_, A, Mp, rows, Li.w, Li.Kp, Li.Np, Li.N, Li.Kp, Li.cst, E);
     return v;
 }
-QuantIn Engine::layernormQ(const Tensor& x, const Norm& nm) {
+QuantIn Engine::layernormQ(const Tensor& x, const Norm& nm, int32_t** pre) {
     if (nm.C != x.C) throw std::runtime_error("layernormQ: C mismatch");
     QuantIn q = qalloc(x.B, x.T, x.C);
-    k_lnorm_q(st_, x.d, q.rows(), x.C, nm.g32, nm.beta32, nm.den, q.hi, q.lo, q.e, q.Kp);
+    int32_t* y0 = pre ? (*pre = side(x.n())) : nullptr;
+    k_lnorm_q(st_, x.d, q.rows(), x.C, nm.g32, nm.beta32, nm.den, q.hi, q.lo, q.e, q.Kp, y0);
     return q;
 }
-QuantIn Engine::groupnormQ(const Tensor& x, const Norm& nm) {
+QuantIn Engine::groupnormQ(const Tensor& x, const Norm& nm, int32_t** pre) {
     if (nm.C != x.C) throw std::runtime_error("groupnormQ: C mismatch");
     QuantIn q = qalloc(x.B, x.T, x.C);
+    int32_t* y0 = pre ? (*pre = side(x.n())) : nullptr;
     size_t mk = arena_.mark();
     GnStat* gs = x.gnst;
     if (gs) k_gn_fin1(st_, gs, x.B * 32, i64(x.T) * (x.C / 32)); else { gs = (GnStat*)arena_.alloc(sizeof(GnStat) * x.B * 32); k_gn_stats1(st_, x.d, x.B, x.T, x.C, 32, gs); }
     k_gn_stats2(st_, x.d, x.B, x.T, x.C, 32, nm.den, gs);
-    k_gn_apply_row(st_, x.d, x.B, x.T, x.C, 32, gs, nm.g32, nm.beta32, nullptr, nullptr, nullptr, q.hi, q.lo, q.e, q.Kp);
+    k_gn_apply_row(st_, x.d, x.B, x.T, x.C, 32, gs, nm.g32, nm.beta32, nullptr, nullptr, nullptr, q.hi, q.lo, q.e, q.Kp, y0);
     arena_.release(mk);
     return q;
 }
-Tensor Engine::groupnormSilu(const Tensor& x, const Norm& nm, u32*& pm) {
+Tensor Engine::groupnormSilu(const Tensor& x, const Norm& nm, u32*& pm, int32_t** pre) {
     if (nm.C != x.C) throw std::runtime_error("groupnormSilu: C mismatch");
     Tensor y = talloc(x.B, x.T, x.C);
     pm = (u32*)arena_.alloc(size_t(x.B) * x.T * 4);
+    int32_t* y0 = pre ? (*pre = side(x.n())) : nullptr;
     size_t mk = arena_.mark();
     GnStat* gs = x.gnst;
     if (gs) k_gn_fin1(st_, gs, x.B * 32, i64(x.T) * (x.C / 32)); else { gs = (GnStat*)arena_.alloc(sizeof(GnStat) * x.B * 32); k_gn_stats1(st_, x.d, x.B, x.T, x.C, 32, gs); }
     k_gn_stats2(st_, x.d, x.B, x.T, x.C, 32, nm.den, gs);
-    k_gn_apply_row(st_, x.d, x.B, x.T, x.C, 32, gs, nm.g32, nm.beta32, dm_.lutSigmoid32, y.d, pm, nullptr, nullptr, nullptr, 0);
+    k_gn_apply_row(st_, x.d, x.B, x.T, x.C, 32, gs, nm.g32, nm.beta32, dm_.lutSigmoid32, y.d, pm, nullptr, nullptr, nullptr, 0, y0);
     arena_.release(mk);
     return y;
 }
-Tensor Engine::conv3(const Tensor& x, int H, int W, const Lin& L, int stride, int32_t* out, const int32_t* residual, const u32* pmIn, GnStat* gnOut) {
+Tensor Engine::conv3(const Tensor& x, int H, int W, const Lin& L, int stride, int32_t* out, const int32_t* residual, const u32* pmIn, GnStat* gnOut, int32_t** pre) {
     if (!L.conv3 || x.C * 9 != L.K) throw std::runtime_error("conv3: shape mismatch");
     int Ho = (H - 1) / stride + 1, Wo = (W - 1) / stride + 1; int rows = x.B * Ho * Wo, Mp = int(align_up(rows, 64));
     Tensor y; y.B = x.B; y.T = Ho * Wo; y.C = L.N; y.d = out ? out : (int32_t*)arena_.alloc(y.n() * 4);
     if (gnOut && gnFusable(y.T, L.N)) y.gnst = gnOut;
+    int32_t* y0 = pre ? (*pre = side(size_t(Mp) * L.N)) : nullptr;
     size_t mk = arena_.mark();
     u32* pm = const_cast<u32*>(pmIn);
     if (!pm) { pm = (u32*)arena_.alloc(size_t(x.B) * H * W * 4); k_pixmax(st_, x.d, x.B * H * W, x.C, pm); }
@@ -263,18 +343,18 @@ Tensor Engine::conv3(const Tensor& x, int H, int W, const Lin& L, int stride, in
     if (cfg_.fusedLoader && useHl(L) && x.C % 16 == 0) {           // implicit im2col inside the GEMM (no int8 planes)
         k_conv_e(st_, pm, x.B, H, W, stride, e);
         ASrc A; A.src = SRC_CONV32; A.img = x.d; A.H = H; A.W = W; A.C = x.C; A.stride = stride; A.Ho = Ho; A.Wo = Wo; A.K = L.K; A.e = e;
-        AEpi E; E.epi = EPI_PLAIN; E.Y = y.d; E.ldy = L.N; E.residual = residual; E.gnstat = y.gnst; E.gnT = y.T;
+        AEpi E; E.epi = EPI_PLAIN; E.Y = y.d; E.ldy = L.N; E.residual = residual; E.gnstat = y.gnst; E.gnT = y.T; E.Y0 = y0;
         k_gemm_hl2(st_, A, Mp, rows, L.w, L.Kp, L.Np, L.N, L.Kp, L.cst, E);
         arena_.release(mk);
         return y;
     }
     int8_t* hi = (int8_t*)arena_.alloc(size_t(2) * Mp * L.Kp); int8_t* lo = hi + size_t(Mp) * L.Kp;
     k_im2col3(st_, x.d, pm, x.B, H, W, x.C, stride, hi, lo, e, L.Kp);
-    if (useHl(L)) { ASrc A; A.src = SRC_I8; A.hi = hi; A.lo = lo; A.ld8 = L.Kp; A.e = e; AEpi E; E.epi = EPI_PLAIN; E.Y = y.d; E.ldy = L.N; E.residual = residual; E.gnstat = y.gnst; E.gnT = y.T;
+    if (useHl(L)) { ASrc A; A.src = SRC_I8; A.hi = hi; A.lo = lo; A.ld8 = L.Kp; A.e = e; AEpi E; E.epi = EPI_PLAIN; E.Y = y.d; E.ldy = L.N; E.residual = residual; E.gnstat = y.gnst; E.gnT = y.T; E.Y0 = y0;
                    k_gemm_hl2(st_, A, Mp, rows, L.w, L.Kp, L.Np, L.N, L.Kp, L.cst, E); arena_.release(mk); return y; }
     int32_t* Chi = (int32_t*)arena_.alloc(size_t(2) * Mp * L.Np * 4); int32_t* Clo = Chi + size_t(Mp) * L.Np;
     gemm_.run(st_, hi, L.Kp, 0, L.w, L.Kp, 0, Chi, L.Np, 0, 2 * Mp, L.Np, L.Kp);
-    k_epilogue(st_, Chi, Clo, rows, L.N, L.Np, L.cst, e, y.d, L.N, residual, y.gnst, y.T);
+    k_epilogue(st_, Chi, Clo, rows, L.N, L.Np, L.cst, e, y.d, L.N, residual, y.gnst, y.T, y0);
     arena_.release(mk);
     return y;
 }
@@ -315,7 +395,7 @@ HeadQ Engine::headAlloc(int B, int heads, int T, int Tp) {
     h.e = (int32_t*)arena_.alloc(G * Tp * 4); h.hs = (i64*)arena_.alloc(G * Tp * 8); h.ls = (i64*)arena_.alloc(G * Tp * 8); h.tsum = (i64*)arena_.alloc(G * Tp * 8);
     return h;
 }
-void Engine::linQ3H(const QuantIn& q, const Lin& L, int C, int heads, int Treal, HeadQ& qh, HeadQ& kh, Tensor& v) {
+void Engine::linQ3H(const QuantIn& q, const Lin& L, int C, int heads, int Treal, HeadQ& qh, HeadQ& kh, Tensor& v, int32_t** qInt, int32_t** kInt) {
     if (q.K != L.K || L.N != 3 * C || C != heads * 64) throw std::runtime_error("linQ3H: shape mismatch");
     const int rows = q.rows(), Mp = q.Mp;
     const int TpQ = int(align_up(Treal, 128)), TpK = int(align_up(Treal, 64));
@@ -323,6 +403,8 @@ void Engine::linQ3H(const QuantIn& q, const Lin& L, int C, int heads, int Treal,
     v = talloc(q.B, q.T, C);
     ASrc A; A.src = SRC_I8; A.hi = q.hi; A.lo = q.lo; A.ld8 = L.Kp; A.e = q.e;
     AEpi E; E.epi = EPI_QKV; E.Y2 = v.d; E.heads = heads; E.T = q.T; E.TpQ = TpQ; E.TpK = TpK; E.C = C;
+    if (qInt && lg_) { *qInt = side(size_t(rows) * C); E.Yq = *qInt; }
+    if (kInt && lg_) { *kInt = side(size_t(rows) * C); E.Yk = *kInt; }
     E.qhi = qh.hi; E.qlo = qh.lo; E.qe = qh.e; E.qhs = qh.hs; E.qls = qh.ls; E.qts = qh.tsum; E.khi = kh.hi; E.klo = kh.lo; E.ke = kh.e; E.khs = kh.hs; E.kls = kh.ls; E.kts = kh.tsum;
     k_gemm_hl2(st_, A, Mp, rows, L.w, L.Kp, L.Np, L.N, L.Kp, L.cst, E);
     const int G = q.B * heads;
@@ -391,83 +473,151 @@ Tensor Engine::resnet(const Tensor& x, int H, int W, const std::string& p) {
     Tensor out = talloc(x.B, x.T, c2.N);
     GnStat* gOut = gnFusable(out.T, out.C) ? gnAlloc(out.B) : nullptr;       // lives with `out`
     size_t mk = arena_.mark();
-    u32* pm1 = nullptr; u32* pm2 = nullptr;
-    Tensor h = groupnormSilu(x, dm_.norm(p + ".norm1"), pm1);
+    const size_t xs_ = size_t(x.T) * x.C;
+    u32* pm1 = nullptr; u32* pm2 = nullptr; int32_t* pre = nullptr;
+    Tensor h = groupnormSilu(x, dm_.norm(p + ".norm1"), pm1, &pre);
+    hashCHW(VIR_GROUPNORM, x.C, H, W, pre, x.B, xs_); hashCHW(VIR_LUT_ACT, x.C, H, W, h.d, x.B, xs_);
+    flushLeaves();
     GnStat* g1 = gnFusable(h.T, c1.N) ? gnAlloc(h.B) : nullptr;
     h = conv3(h, H, W, c1, 1, nullptr, nullptr, pm1, g1);
-    Tensor h2 = groupnormSilu(h, dm_.norm(p + ".norm2"), pm2);
-    Tensor o;
-    if (dm_.hasLin(p + ".conv_shortcut")) { Tensor xs = lin(x, dm_.lin(p + ".conv_shortcut")); o = conv3(h2, H, W, c2, 1, out.d, xs.d, pm2, gOut); }
-    else o = conv3(h2, H, W, c2, 1, out.d, x.d, pm2, gOut);
+    hashCHW(VIR_CONV2D, c1.N, H, W, h.d, h.B, size_t(h.T) * h.C);
+    Tensor h2 = groupnormSilu(h, dm_.norm(p + ".norm2"), pm2, &pre);
+    hashCHW(VIR_GROUPNORM, h.C, H, W, pre, h.B, size_t(h.T) * h.C); hashCHW(VIR_LUT_ACT, h.C, H, W, h2.d, h.B, size_t(h.T) * h.C);
+    flushLeaves();
+    Tensor o; int32_t* cpre = nullptr;
+    if (dm_.hasLin(p + ".conv_shortcut")) {
+        Tensor xs = lin(x, dm_.lin(p + ".conv_shortcut"));
+        o = conv3(h2, H, W, c2, 1, out.d, xs.d, pm2, gOut, &cpre);
+        hashCHW(VIR_CONV2D, c2.N, H, W, cpre, out.B, size_t(out.T) * out.C);        // conv2 before the residual add
+        hashCHW(VIR_CONV2D, xs.C, H, W, xs.d, xs.B, size_t(xs.T) * xs.C);           // 1x1 shortcut
+    } else {
+        o = conv3(h2, H, W, c2, 1, out.d, x.d, pm2, gOut, &cpre);
+        hashCHW(VIR_CONV2D, c2.N, H, W, cpre, out.B, size_t(out.T) * out.C);
+    }
+    hashCHW(VIR_ADD, out.C, H, W, out.d, out.B, size_t(out.T) * out.C);
     out.gnst = o.gnst;
+    syncLeaves();                                     // h, h2 and the side buffers are released below
     arena_.release(mk);
     return out;
 }
-Tensor Engine::transformer(const Tensor& x, const std::string& p, int heads) {
+Tensor Engine::transformer(const Tensor& x, int H, int W, const std::string& p, int heads) {
     Tensor out = talloc(x.B, x.T, x.C);
     GnStat* gOut = gnFusable(out.T, out.C) ? gnAlloc(out.B) : nullptr;
     size_t mk = arena_.mark();
     std::string b = p + ".transformer_blocks.0";
     Tensor h = talloc(x.B, x.T, dm_.lin(p + ".proj_in").N);
+    const int B = x.B, T = x.T, C = h.C; const size_t hs_ = size_t(T) * C, xs_ = size_t(x.T) * x.C;
     {
         size_t m2 = arena_.mark();
-        QuantIn xq = groupnormQ(x, dm_.norm(p + ".norm"));
+        int32_t* gn = nullptr;
+        QuantIn xq = groupnormQ(x, dm_.norm(p + ".norm"), &gn);
+        hashCHW(VIR_GROUPNORM, x.C, H, W, gn, B, xs_);                 // [C,H,W] GroupNorm output
+        hashTC(VIR_RESHAPE, T, x.C, gn, B, x.C, xs_);                   // the same values as [H*W, C] tokens
         linQ(xq, dm_.lin(p + ".proj_in"), h.d);
-        arena_.release(m2);
+        hashTC(VIR_GEMM, T, C, h.d, B, C, hs_);
+        flushLeaves();
+        if (!lg_) arena_.release(m2);
     }
     {
         size_t m2 = arena_.mark();
-        QuantIn n = layernormQ(h, dm_.norm(b + ".norm1"));
+        int32_t* ln = nullptr;
+        QuantIn n = layernormQ(h, dm_.norm(b + ".norm1"), &ln);
+        hashTC(VIR_LAYERNORM, T, C, ln, B, C, hs_);
         Tensor a;
         if (cfg_.fusedAttention && useHl(dm_.lin(b + ".attn1.to_qkv"))) {
-            HeadQ qh, kh; Tensor v; linQ3H(n, dm_.lin(b + ".attn1.to_qkv"), h.C, heads, h.T, qh, kh, v);
+            HeadQ qh, kh; Tensor v; int32_t *qi = nullptr, *ki = nullptr;
+            linQ3H(n, dm_.lin(b + ".attn1.to_qkv"), h.C, heads, h.T, qh, kh, v, &qi, &ki);
+            hashTC(VIR_GEMM, T, C, qi, B, C, hs_); hashTC(VIR_GEMM, T, C, ki, B, C, hs_); hashTC(VIR_GEMM, T, C, v.d, B, C, hs_);
             AttnKV kv = quantKVH(kh, v, heads);
             a = attentionH(qh, kv, heads, false, h.T, h.C);
         } else {
             Tensor q, k, v; linQ3(n, dm_.lin(b + ".attn1.to_qkv"), h.C, q, k, v);
+            hashTC(VIR_GEMM, T, C, q.d, B, C, hs_); hashTC(VIR_GEMM, T, C, k.d, B, C, hs_); hashTC(VIR_GEMM, T, C, v.d, B, C, hs_);
             AttnKV kv = quantKV(k, v, heads);
             a = attention(q, kv, heads, false, q.T);
         }
-        linX(a, dm_.lin(b + ".attn1.to_out.0"), h.d, h.d);
-        arena_.release(m2);
+        hashTC(VIR_ATTENTION, T, C, a.d, B, C, hs_);
+        flushLeaves();
+        int32_t* pre = nullptr;
+        Tensor hn = linX(a, dm_.lin(b + ".attn1.to_out.0"), lg_ ? nullptr : h.d, h.d, EPI_PLAIN, false, nullptr, &pre);   // leaf mode: out of place (h.d is being hashed)
+        h.d = hn.d;
+        hashTC(VIR_GEMM, T, C, pre, B, C, hs_); hashTC(VIR_ADD, T, C, h.d, B, C, hs_);
+        flushLeaves();
+        if (!lg_) arena_.release(m2);
     }
     {
         size_t m2 = arena_.mark();
-        QuantIn n = layernormQ(h, dm_.norm(b + ".norm2"));
+        int32_t* ln = nullptr;
+        QuantIn n = layernormQ(h, dm_.norm(b + ".norm2"), &ln);
+        hashTC(VIR_LAYERNORM, T, C, ln, B, C, hs_);
         Tensor q = linQ(n, dm_.lin(b + ".attn2.to_q"));
+        hashTC(VIR_GEMM, T, C, q.d, B, C, hs_);
+        if (lg_) {   // prompt-constant cross-attention keys/values: the same int32 outputs for every sample
+            auto ci = crossInt_.find(b); if (ci == crossInt_.end()) throw std::runtime_error("no cross K/V int32 for " + b);
+            hashTC(VIR_GEMM, 77, C, ci->second.first, B, C, 0); hashTC(VIR_GEMM, 77, C, ci->second.second, B, C, 0);
+        }
         auto it = crossKV_.find(b); if (it == crossKV_.end()) throw std::runtime_error("no cross KV for " + b);
         Tensor a = attention(q, it->second, heads, false, q.T);
-        linX(a, dm_.lin(b + ".attn2.to_out.0"), h.d, h.d);
-        arena_.release(m2);
+        hashTC(VIR_ATTENTION, T, C, a.d, B, C, hs_);
+        flushLeaves();
+        int32_t* pre = nullptr;
+        Tensor hn = linX(a, dm_.lin(b + ".attn2.to_out.0"), lg_ ? nullptr : h.d, h.d, EPI_PLAIN, false, nullptr, &pre);
+        h.d = hn.d;
+        hashTC(VIR_GEMM, T, C, pre, B, C, hs_); hashTC(VIR_ADD, T, C, h.d, B, C, hs_);
+        flushLeaves();
+        if (!lg_) arena_.release(m2);
     }
     {
         size_t m2 = arena_.mark();
-        QuantIn n = layernormQ(h, dm_.norm(b + ".norm3"));
+        int32_t* ln = nullptr;
+        QuantIn n = layernormQ(h, dm_.norm(b + ".norm3"), &ln);
+        hashTC(VIR_LAYERNORM, T, C, ln, B, C, hs_);
         const int F = dm_.lin(b + ".ff.net.0.proj.a").N; const Lin& Li = dm_.lin(b + ".ff.net.0.proj.agi");
-        if (cfg_.fusedLoader && useHl(Li)) { Tensor v = gegluX(n, Li, F); Tensor hh = linX(v, dm_.lin(b + ".ff.net.2"), h.d, h.d, EPI_PLAIN, true); h.rowmax = hh.rowmax; }
-        else { QuantIn aq = linQGegluQ(n, dm_.lin(b + ".ff.net.0.proj.ag"), F, &Li); linQ(aq, dm_.lin(b + ".ff.net.2"), h.d, h.d); }
-        arena_.release(m2);
+        if (cfg_.fusedLoader && useHl(Li)) {
+            int32_t *fa = nullptr, *fg = nullptr, *fge = nullptr;
+            Tensor v = gegluX(n, Li, F, &fa, &fg, &fge);
+            const size_t fs_ = size_t(T) * F;
+            hashTC(VIR_GEMM, T, F, fa, B, F, fs_); hashTC(VIR_GEMM, T, F, fg, B, F, fs_); hashTC(VIR_LUT_ACT, T, F, fge, B, F, fs_); hashTC(VIR_MUL, T, F, v.d, B, F, fs_);
+            flushLeaves();
+            int32_t* pre = nullptr;
+            Tensor hh = linX(v, dm_.lin(b + ".ff.net.2"), lg_ ? nullptr : h.d, h.d, EPI_PLAIN, true, nullptr, &pre); h.d = hh.d; h.rowmax = hh.rowmax;
+            hashTC(VIR_GEMM, T, C, pre, B, C, hs_); hashTC(VIR_ADD, T, C, h.d, B, C, hs_);
+        } else {
+            if (lg_) throw std::runtime_error("leaf mode needs the custom GEMM for the GEGLU projection (raise --gemm-max-k)");
+            QuantIn aq = linQGegluQ(n, dm_.lin(b + ".ff.net.0.proj.ag"), F, &Li); linQ(aq, dm_.lin(b + ".ff.net.2"), h.d, h.d);
+        }
+        flushLeaves();
+        if (!lg_) arena_.release(m2);
     }
-    { Tensor o = linX(h, dm_.lin(p + ".proj_out"), out.d, x.d, EPI_PLAIN, false, gOut); out.gnst = o.gnst; }
+    {
+        int32_t* pre = nullptr;
+        Tensor o = linX(h, dm_.lin(p + ".proj_out"), out.d, x.d, EPI_PLAIN, false, gOut, &pre); out.gnst = o.gnst;
+        hashTC(VIR_GEMM, T, x.C, pre, B, x.C, xs_);                    // proj_out as tokens
+        hashCHW(VIR_RESHAPE, x.C, H, W, pre, B, xs_);                   // back to [C,H,W]
+        hashCHW(VIR_ADD, x.C, H, W, out.d, B, xs_);                     // + residual
+    }
+    syncLeaves();                                                      // everything below mk is released
     arena_.release(mk);
     return out;
 }
 void Engine::unet(const Tensor& x, Tensor& eps) {
     static const int HEADS[4] = {5, 10, 20, 20};
-    int H = 64, W = 64;
+    int H = 64, W = 64; const int B = x.B;
     Tensor h = conv3(x, H, W, dm_.lin("unet.conv_in"), 1, nullptr, nullptr, nullptr, gnFusable(x.T, dm_.lin("unet.conv_in").N) ? gnAlloc(x.B) : nullptr);
+    hashCHW(VIR_CONV2D, h.C, H, W, h.d, B, size_t(h.T) * h.C);
     std::vector<Tensor> skips; skips.push_back(h);
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 2; ++j) {
             h = resnet(h, H, W, "unet.down_blocks." + std::to_string(i) + ".resnets." + std::to_string(j));
-            if (i < 3) h = transformer(h, "unet.down_blocks." + std::to_string(i) + ".attentions." + std::to_string(j), HEADS[i]);
+            if (i < 3) h = transformer(h, H, W, "unet.down_blocks." + std::to_string(i) + ".attentions." + std::to_string(j), HEADS[i]);
             skips.push_back(h);
         }
         if (i < 3) { const Lin& Ld = dm_.lin("unet.down_blocks." + std::to_string(i) + ".downsamplers.0.conv"); const int To = (H / 2) * (W / 2);
-                     h = conv3(h, H, W, Ld, 2, nullptr, nullptr, nullptr, gnFusable(To, Ld.N) ? gnAlloc(h.B) : nullptr); H /= 2; W /= 2; skips.push_back(h); }
+                     h = conv3(h, H, W, Ld, 2, nullptr, nullptr, nullptr, gnFusable(To, Ld.N) ? gnAlloc(h.B) : nullptr); H /= 2; W /= 2; skips.push_back(h);
+                     hashCHW(VIR_CONV2D, h.C, H, W, h.d, B, size_t(h.T) * h.C); }
     }
     h = resnet(h, H, W, "unet.mid_block.resnets.0");
-    h = transformer(h, "unet.mid_block.attentions.0", 20);
+    h = transformer(h, H, W, "unet.mid_block.attentions.0", 20);
     h = resnet(h, H, W, "unet.mid_block.resnets.1");
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 3; ++j) {
@@ -475,18 +625,24 @@ void Engine::unet(const Tensor& x, Tensor& eps) {
             Tensor c = talloc(h.B, h.T, h.C + s.C);
             c.gnst = (cfg_.gnFuse && cfg_.fusedLoader && c.C % 32 == 0 && (size_t(c.T) * c.C) % 256 == 0) ? gnAlloc(c.B) : nullptr;
             k_concat(st_, h.d, h.C, s.d, s.C, h.B * h.T, c.d, c.gnst, c.T);
+            hashCHW(VIR_CONCAT, c.C, H, W, c.d, B, size_t(c.T) * c.C);
             h = resnet(c, H, W, "unet.up_blocks." + std::to_string(i) + ".resnets." + std::to_string(j));
-            if (i > 0) h = transformer(h, "unet.up_blocks." + std::to_string(i) + ".attentions." + std::to_string(j), HEADS[3 - i]);
+            if (i > 0) h = transformer(h, H, W, "unet.up_blocks." + std::to_string(i) + ".attentions." + std::to_string(j), HEADS[3 - i]);
         }
         if (i < 3) {
             Tensor u = talloc(h.B, h.T * 4, h.C);
             k_upsample2(st_, h.d, h.B, H, W, h.C, u.d); H *= 2; W *= 2;
+            hashCHW(VIR_UPSAMPLE, u.C, H, W, u.d, B, size_t(u.T) * u.C);
             { const Lin& Lu = dm_.lin("unet.up_blocks." + std::to_string(i) + ".upsamplers.0.conv"); h = conv3(u, H, W, Lu, 1, nullptr, nullptr, nullptr, gnFusable(u.T, Lu.N) ? gnAlloc(u.B) : nullptr); }
+            hashCHW(VIR_CONV2D, h.C, H, W, h.d, B, size_t(h.T) * h.C);
         }
     }
-    u32* pmo = nullptr;
-    Tensor n = groupnormSilu(h, dm_.norm("unet.conv_norm_out"), pmo);
+    u32* pmo = nullptr; int32_t* pre = nullptr;
+    Tensor n = groupnormSilu(h, dm_.norm("unet.conv_norm_out"), pmo, &pre);
+    hashCHW(VIR_GROUPNORM, h.C, H, W, pre, B, size_t(h.T) * h.C); hashCHW(VIR_LUT_ACT, h.C, H, W, n.d, B, size_t(h.T) * h.C);
     conv3(n, H, W, dm_.lin("unet.conv_out"), 1, eps.d, nullptr, pmo);
+    hashCHW(VIR_CONV2D, eps.C, H, W, eps.d, B, size_t(eps.T) * eps.C);
+    syncLeaves();
 }
 Tensor Engine::textEncoder(const std::vector<int>& ids) {
     const int T = 77, Tp = 96, D = 1024;
@@ -495,35 +651,66 @@ Tensor Engine::textEncoder(const std::vector<int>& ids) {
     CUDA_CHECK(cudaMemcpyAsync(dIds_, h.data(), T * 4, cudaMemcpyHostToDevice, st_));
     Tensor x = talloc(1, Tp, D);
     k_text_embed(st_, dIds_, T, Tp, dm_.tokW, dm_.tokM, dm_.tokS, dm_.tePos, D, x.d);
+    hashTC(VIR_EMBED, T, D, x.d, 1, D, 0);                      // rows 0..76 of the [96, D] buffer
     for (int l = 0; l < 23; ++l) {
         std::string p = "te.layers." + std::to_string(l);
         size_t mk = arena_.mark();
-        QuantIn n = layernormQ(x, dm_.norm(p + ".layer_norm1"));
+        int32_t* ln = nullptr;
+        QuantIn n = layernormQ(x, dm_.norm(p + ".layer_norm1"), &ln);
+        hashTC(VIR_LAYERNORM, T, D, ln, 1, D, 0);
         Tensor a;
         if (cfg_.fusedAttention && useHl(dm_.lin(p + ".self_attn.qkv"))) {
-            HeadQ qh, kh; Tensor v; linQ3H(n, dm_.lin(p + ".self_attn.qkv"), D, 16, T, qh, kh, v);   // Treal = 77 (rows 77..95 of x are padding)
+            HeadQ qh, kh; Tensor v; int32_t *qi = nullptr, *ki = nullptr;
+            linQ3H(n, dm_.lin(p + ".self_attn.qkv"), D, 16, T, qh, kh, v, &qi, &ki);   // Treal = 77 (rows 77..95 of x are padding)
+            hashTC(VIR_GEMM, T, D, qi, 1, D, 0); hashTC(VIR_GEMM, T, D, ki, 1, D, 0); hashTC(VIR_GEMM, T, D, v.d, 1, D, 0);
             AttnKV kv = quantKVH(kh, v, 16);
             a = attentionH(qh, kv, 16, true, T, D);
         } else {
             Tensor q, k, v; linQ3(n, dm_.lin(p + ".self_attn.qkv"), D, q, k, v);
+            hashTC(VIR_GEMM, T, D, q.d, 1, D, 0); hashTC(VIR_GEMM, T, D, k.d, 1, D, 0); hashTC(VIR_GEMM, T, D, v.d, 1, D, 0);
             k.T = T; v.T = T;                    // only the 77 real rows are keys/values
             AttnKV kv = quantKV(k, v, 16);
             a = attention(q, kv, 16, true, T);
         }
-        linX(a, dm_.lin(p + ".self_attn.out_proj"), x.d, x.d);
+        hashTC(VIR_ATTENTION, T, D, a.d, 1, D, 0);
+        syncLeaves();
+        int32_t* pre = nullptr;
+        linX(a, dm_.lin(p + ".self_attn.out_proj"), x.d, x.d, EPI_PLAIN, false, nullptr, &pre);
+        hashTC(VIR_GEMM, T, D, pre, 1, D, 0); hashTC(VIR_ADD, T, D, x.d, 1, D, 0);
+        syncLeaves();
         arena_.release(mk); mk = arena_.mark();
-        QuantIn n2 = layernormQ(x, dm_.norm(p + ".layer_norm2"));
+        int32_t* ln2 = nullptr;
+        QuantIn n2 = layernormQ(x, dm_.norm(p + ".layer_norm2"), &ln2);
+        hashTC(VIR_LAYERNORM, T, D, ln2, 1, D, 0);
         Tensor f;
         if (cfg_.fusedLoader && useHl(dm_.lin(p + ".mlp.fc1"))) {
             const Lin& L1 = dm_.lin(p + ".mlp.fc1"); f.B = 1; f.T = Tp; f.C = L1.N; f.d = (int32_t*)arena_.alloc(f.n() * 4); f.rowmax = rowmaxAlloc(Tp);
+            int32_t* pre1 = side(f.n());
             ASrc A; A.src = SRC_I8; A.hi = n2.hi; A.lo = n2.lo; A.ld8 = L1.Kp; A.e = n2.e;
-            AEpi E; E.epi = EPI_GELU; E.Y = f.d; E.ldy = L1.N; E.Lphi = dm_.lutPhi32; E.rowmax = f.rowmax;
+            AEpi E; E.epi = EPI_GELU; E.Y = f.d; E.ldy = L1.N; E.Lphi = dm_.lutPhi32; E.rowmax = f.rowmax; E.Y0 = pre1;
             k_gemm_hl2(st_, A, n2.Mp, Tp, L1.w, L1.Kp, L1.Np, L1.N, L1.Kp, L1.cst, E);
-            linX(f, dm_.lin(p + ".mlp.fc2"), x.d, x.d);
-        } else { f = linQ(n2, dm_.lin(p + ".mlp.fc1")); k_act(st_, f.d, f.n(), dm_.lutPhi32); lin(f, dm_.lin(p + ".mlp.fc2"), x.d, x.d); }
+            hashTC(VIR_GEMM, T, L1.N, pre1, 1, L1.N, 0); hashTC(VIR_LUT_ACT, T, L1.N, f.d, 1, L1.N, 0);
+            syncLeaves();
+            int32_t* pre2 = nullptr;
+            linX(f, dm_.lin(p + ".mlp.fc2"), x.d, x.d, EPI_PLAIN, false, nullptr, &pre2);
+            hashTC(VIR_GEMM, T, D, pre2, 1, D, 0); hashTC(VIR_ADD, T, D, x.d, 1, D, 0);
+        } else {
+            f = linQ(n2, dm_.lin(p + ".mlp.fc1"));
+            hashTC(VIR_GEMM, T, f.C, f.d, 1, f.C, 0);
+            if (lg_) { Tensor f2 = talloc(f.B, f.T, f.C); k_act2(st_, f2.d, f.d, f.n(), dm_.lutPhi32); f = f2; } else k_act(st_, f.d, f.n(), dm_.lutPhi32);
+            hashTC(VIR_LUT_ACT, T, f.C, f.d, 1, f.C, 0);
+            syncLeaves();
+            int32_t* pre2 = side(size_t(Tp) * D);
+            lin(f, dm_.lin(p + ".mlp.fc2"), x.d, x.d, pre2);
+            hashTC(VIR_GEMM, T, D, pre2, 1, D, 0); hashTC(VIR_ADD, T, D, x.d, 1, D, 0);
+        }
+        syncLeaves();
         arena_.release(mk);
     }
-    return layernorm(x, dm_.norm("te.final_layer_norm"));
+    Tensor y = layernorm(x, dm_.norm("te.final_layer_norm"));
+    hashTC(VIR_LAYERNORM, T, D, y.d, 1, D, 0);
+    syncLeaves();
+    return y;
 }
 void Engine::setPrompt(const std::vector<int>& tokens) {
     if (havePrompt_ && tokens == promptTokens_) return;
@@ -532,7 +719,9 @@ void Engine::setPrompt(const std::vector<int>& tokens) {
     if (ids.size() > 77) throw std::runtime_error("prompt too long");
     while (ids.size() < 77) ids.push_back(0);
     arena_.reset();
+    if (lg_) { teHash_ = true; cur_ = 0; }
     Tensor ctx = textEncoder(ids);           // [1, 96, 1024]
+    if (lg_) { syncLeaves(); teHash_ = false; if (cur_ != lg_->unetStart()) throw std::runtime_error("leaf plan: text encoder produced " + std::to_string(cur_) + " nodes, graph has " + std::to_string(lg_->unetStart())); }
     ctx.T = 77;
     // cross-attention KV per transformer block, replicated for the batch
     static const int HEADS[4] = {5, 10, 20, 20};
@@ -545,6 +734,12 @@ void Engine::setPrompt(const std::vector<int>& tokens) {
         std::string b = bl.first + ".transformer_blocks.0"; int heads = bl.second;
         size_t mk = arena_.mark();
         Tensor k = lin(ctx, dm_.lin(b + ".attn2.to_k")), v = lin(ctx, dm_.lin(b + ".attn2.to_v"));
+        if (lg_) {   // keep the int32 K/V (VIR GEMM nodes): hashed into every sample's leaves during the forward
+            auto& ci = crossInt_[b];
+            if (!ci.first) { ci.first = (int32_t*)palloc(k.n() * 4); ci.second = (int32_t*)palloc(v.n() * 4); }
+            CUDA_CHECK(cudaMemcpyAsync(ci.first, k.d, k.n() * 4, cudaMemcpyDeviceToDevice, st_));
+            CUDA_CHECK(cudaMemcpyAsync(ci.second, v.d, v.n() * 4, cudaMemcpyDeviceToDevice, st_));
+        }
         AttnKV one = quantKV(k, v, heads);          // G = heads
         AttnKV& kv = crossKV_[b];
         int G1 = heads, Tkp = one.Tkp;
@@ -595,17 +790,24 @@ long Engine::testAttention(int B, int Tq, int Tk, int heads, bool causal, int sc
     if (bad) { size_t i = size_t(firstBad); std::printf("  first mismatch at [b=%zu t=%zu c=%zu]: ref %d got %d\n", i / (size_t(Tq) * C), (i / C) % Tq, i % C, hr[i], hg[i]); }
     return bad;
 }
-void Engine::forward() { forwardIO(hSeeds_, dSeeds_, dOut_, hOut_); }
-void Engine::forwardIO(uint8_t* hSeeds, uint8_t* dSeeds, uint8_t* dOut, uint8_t* hOut) {
+void Engine::forward() { forwardIO(0, hSeeds_, dSeeds_, dOut_, hOut_); }
+void Engine::forwardIO(int slot, uint8_t* hSeeds, uint8_t* dSeeds, uint8_t* dOut, uint8_t* hOut) {
     int B = cfg_.batch;
     CUDA_CHECK(cudaMemcpyAsync(dSeeds, hSeeds, 32 * B, cudaMemcpyHostToDevice, st_));
     arena_.reset();
+    if (lg_) { if (!havePrompt_) throw std::runtime_error("leaf mode: no prompt"); ensureLeafBuffers(slot); cur_ = lg_->unetStart(); curSlot_ = slot; }
     k_noise(st_, dSeeds, B, dm_.lutGauss, dm_.cCin, dNoise_, dX_);
     Tensor x; x.d = dX_; x.B = B; x.T = 4096; x.C = 4;
     Tensor eps; eps.d = dEps_; eps.B = B; eps.T = 4096; eps.C = 4;
     unet(x, eps);
     k_finalize(st_, dNoise_, dEps_, B, dm_.cSig, dOut);
     CUDA_CHECK(cudaMemcpyAsync(hOut, dOut, 32768 * B, cudaMemcpyDeviceToHost, st_));
+    if (lg_) {
+        if (cur_ != lg_->nodes()) throw std::runtime_error("leaf plan: engine produced " + std::to_string(cur_) + " nodes, graph has " + std::to_string(lg_->nodes()));
+        syncLeaves();
+        k_leaf_digests(st_, B, lg_->leafCount(), dMeta_, subsS_[slot], subsStride_, promptSubs_, promptLeaves_, leavesS_[slot], leavesStride_);
+        CUDA_CHECK(cudaMemcpyAsync(hLeavesS_[slot], leavesS_[slot], size_t(B) * leavesStride_, cudaMemcpyDeviceToHost, st_));
+    }
 }
 void Engine::ensureSlot(int slot) {
     if (evDone_[slot]) return;
@@ -620,11 +822,11 @@ void Engine::ensureSlot(int slot) {
     CUDA_CHECK(cudaEventCreateWithFlags(&evDone_[slot], cudaEventDisableTiming | cudaEventBlockingSync));
     if (!cfg_.graph) return;
     // warm-up (plans/autotune) once, then capture a graph bound to this slot's buffers
-    forwardIO(hSeedsS_[slot], dSeedsS_[slot], dOutS_[slot], hOutS_[slot]);
+    forwardIO(slot, hSeedsS_[slot], dSeedsS_[slot], dOutS_[slot], hOutS_[slot]);
     CUDA_CHECK(cudaStreamSynchronize(st_)); CUDA_CHECK(cudaGetLastError());
     cudaGraph_t g;
     CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
-    forwardIO(hSeedsS_[slot], dSeedsS_[slot], dOutS_[slot], hOutS_[slot]);
+    forwardIO(slot, hSeedsS_[slot], dSeedsS_[slot], dOutS_[slot], hOutS_[slot]);
     CUDA_CHECK(cudaStreamEndCapture(st_, &g));
     CUDA_CHECK(cudaGraphInstantiate(&gexecS_[slot], g, 0));
     cudaGraphDestroy(g);
@@ -635,19 +837,20 @@ void Engine::submit(const uint8_t* seeds) {
     CUDA_CHECK(cudaSetDevice(dm_.device));
     const int slot = subSlot_; ensureSlot(slot);
     std::memcpy(hSeedsS_[slot], seeds, 32 * cfg_.batch);
-    if (cfg_.graph) CUDA_CHECK(cudaGraphLaunch(gexecS_[slot], st_)); else forwardIO(hSeedsS_[slot], dSeedsS_[slot], dOutS_[slot], hOutS_[slot]);
+    if (cfg_.graph) CUDA_CHECK(cudaGraphLaunch(gexecS_[slot], st_)); else forwardIO(slot, hSeedsS_[slot], dSeedsS_[slot], dOutS_[slot], hOutS_[slot]);
     CUDA_CHECK(cudaEventRecord(evDone_[slot], st_));
     subSlot_ ^= 1; ++inflight_;
 }
-void Engine::collect(uint8_t* x0) {
+void Engine::collect(uint8_t* x0, uint8_t* leaves) {
     if (inflight_ == 0) throw std::runtime_error("collect: nothing in flight");
     const int slot = colSlot_;
     CUDA_CHECK(cudaEventSynchronize(evDone_[slot]));
     CUDA_CHECK(cudaGetLastError());
     std::memcpy(x0, hOutS_[slot], 32768 * cfg_.batch);
+    if (leaves && lg_) std::memcpy(leaves, hLeavesS_[slot], size_t(cfg_.batch) * leavesStride_);
     colSlot_ ^= 1; --inflight_;
 }
-void Engine::run(const uint8_t* seeds, uint8_t* x0) {
+void Engine::run(const uint8_t* seeds, uint8_t* x0, uint8_t* leaves) {
     if (!havePrompt_) throw std::runtime_error("run: no prompt set");
     CUDA_CHECK(cudaSetDevice(dm_.device));
     int B = cfg_.batch;
@@ -674,5 +877,6 @@ void Engine::run(const uint8_t* seeds, uint8_t* x0) {
     CUDA_CHECK(cudaGetLastError());
     float ms = 0; cudaEventElapsedTime(&ms, ev0_, ev1_); lastMs = ms;
     std::memcpy(x0, hOut_, 32768 * B);
+    if (leaves && lg_) std::memcpy(leaves, hLeavesS_[0], size_t(B) * leavesStride_);
 }
 }  // namespace meow

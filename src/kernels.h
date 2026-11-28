@@ -13,7 +13,7 @@ void k_quant_rows(cudaStream_t st, const int32_t* X, int M, int K, int ldx, int8
 // y[r,n] = sat32(rshr((256*Chi + Clo + 128*wsum[n]) * m[n], s[n] - e[r]) + b[n]); with residual R: y = sat32(R[r,n] + y) (R may alias Y)
 // cst[n] = {m, s, b, wsum} packed per output column.
 void k_epilogue(cudaStream_t st, const int32_t* Chi, const int32_t* Clo, int M, int N, int ldc, const int4* cst, const int32_t* e, int32_t* Y, int ldy, const int32_t* residual = nullptr,
-                GnStat* gs = nullptr, int T = 0);   // gs: accumulate per-(sample, group) sum/min/max of Y (32 groups, N % 32 == 0, (T*N) % 1024 == 0)
+                GnStat* gs = nullptr, int T = 0, int32_t* Y0 = nullptr);   // Y0: pre-residual value (Fork-M leaves)   // gs: accumulate per-(sample, group) sum/min/max of Y (32 groups, N % 32 == 0, (T*N) % 1024 == 0)
 // pm[b*T+p] = max_c |X[(b*T+p), c]|
 void k_pixmax(cudaStream_t st, const int32_t* X, int rows, int C, uint32_t* pm);
 // 3x3 (pad 1, stride) im2col with per-output-pixel quantisation: cols rows r = b*Ho*Wo + p, K index c*9+ky*3+kx.
@@ -29,6 +29,7 @@ void k_gn_apply(cudaStream_t st, const int32_t* X, int B, int T, int C, int grou
 // LayerNorm over rows of X[M, C]
 void k_lnorm(cudaStream_t st, const int32_t* X, int M, int C, const i64* g, const i64* beta, i64 den, int32_t* Y);
 void k_act(cudaStream_t st, int32_t* X, size_t n, const int32_t* L);                     // x = sat32(rshr(x*lut(x),16)) in place
+void k_act2(cudaStream_t st, int32_t* Y, const int32_t* X, size_t n, const int32_t* L);  // out of place
 void k_geglu(cudaStream_t st, int32_t* A, const int32_t* G, size_t n, const int32_t* Lphi); // a = sat32(rshr(a*gelu(g),16))
 void k_add(cudaStream_t st, int32_t* X, const int32_t* Y, size_t n);                  // x = sat32(x+y)
 void k_concat(cudaStream_t st, const int32_t* A, int Ca, const int32_t* B, int Cb, int rows, int32_t* out, GnStat* gs = nullptr, int T = 0);
@@ -60,10 +61,10 @@ void k_zero(cudaStream_t st, void* p, size_t bytes);
 // zero rows t in [T, Tp) of a head-quantised operand (G groups): value 0 = (0,-128), e 0, hs 0, ls -8192, tsum 0
 void k_quant_heads_pad(cudaStream_t st, int G, int T, int Tp, int8_t* hi, int8_t* lo, int32_t* e, i64* hs, i64* ls, i64* tsum);
 // Row kernels that emit the quantised GEMM operand directly (hi/lo [*, Kp], e[row]); C <= 5120, Kp >= C.
-void k_lnorm_q(cudaStream_t st, const int32_t* X, int M, int C, const int32_t* g, const int32_t* beta, i64 den, int8_t* hi, int8_t* lo, int32_t* e, int Kp);   // C % 4 == 0
+void k_lnorm_q(cudaStream_t st, const int32_t* X, int M, int C, const int32_t* g, const int32_t* beta, i64 den, int8_t* hi, int8_t* lo, int32_t* e, int Kp, int32_t* Y0 = nullptr);   // C % 4 == 0; Y0: the int32 LayerNorm output (Fork-M leaves)
 // GroupNorm apply (+ optional SiLU); block per pixel row. Either quantised output (hi/lo/e, when hi != nullptr) or int32 Y plus the pixel max pm.
 void k_gn_apply_row(cudaStream_t st, const int32_t* X, int B, int T, int C, int groups, const GnStat* gs, const int32_t* g, const int32_t* beta, const int32_t* Lsig,
-                    int32_t* Y, uint32_t* pm, int8_t* hi, int8_t* lo, int32_t* e, int Kp);
+                    int32_t* Y, uint32_t* pm, int8_t* hi, int8_t* lo, int32_t* e, int Kp, int32_t* Y0 = nullptr);   // Y0: GroupNorm output before the activation (Fork-M leaves)
 // Epilogue of a merged GEMM whose N = parts*Cs: column n -> output Y[n / Cs][row][n % Cs] (up to 3 outputs).
 void k_epilogue_split(cudaStream_t st, const int32_t* Chi, const int32_t* Clo, int M, int N, int ldc, const int4* cst, const int32_t* e, int Cs, int32_t* Y0, int32_t* Y1, int32_t* Y2);
 // Epilogue of the merged GEGLU GEMM (N = 2F: [a | g]) fused with a = sat32(rshr(a*gelu(g),16)) and row quantisation -> hi/lo/e [*, Kp>=F].

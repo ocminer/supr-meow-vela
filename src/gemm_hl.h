@@ -23,6 +23,10 @@ struct AEpi {
     // EPI_QKV: N = 3*C, C = heads*64, rows = B*T. q -> (qhi,qlo,qe,qhs,qls,qts) with Tp = TpQ, k -> (khi,...) with Tp = TpK, v -> Y2 [rows, C]
     int heads = 0, T = 0, TpQ = 0, TpK = 0, C = 0;
     int8_t *qhi = nullptr, *qlo = nullptr, *khi = nullptr, *klo = nullptr; int32_t *qe = nullptr, *ke = nullptr; int64_t *qhs = nullptr, *qls = nullptr, *qts = nullptr, *khs = nullptr, *kls = nullptr, *kts = nullptr;
+    // Fork-M leaf side outputs (optional, int32): the values the fusion would otherwise skip, each a VIR node output.
+    int32_t* Y0 = nullptr;                                   // PLAIN: the GEMM value before the residual add; GELU: before the activation (ld = ldy)
+    int32_t *Ya = nullptr, *Yg = nullptr, *Yge = nullptr;    // GEGLU: a, g, gelu(g) [rows, F] (ld = ldy)
+    int32_t *Yq = nullptr, *Yk = nullptr;                    // QKV: q and k as int32 [rows, C] (like v)
 };
 void k_gemm_hl2(cudaStream_t st, const ASrc& A, int Mp, int Mreal, const int8_t* W, int ldw, int Np, int Nreal, int Kp, const int4* cst, const AEpi& E);
 /** e[row] = row_exp(max over the 3x3 window of pm) for the implicit-im2col source (rows = B*Ho*Wo). */

@@ -200,6 +200,12 @@ __global__ void __launch_bounds__(NTHR, C::MINB) gemm_hl_k(const ASrc A, int Mre
                 if (r1 < Mreal) *reinterpret_cast<int2*>(Y2 + size_t(r1) * E.C + head * 64 + d) = make_int2(yv[ni][2], yv[ni][3]); }
             return;
         }
+        if (int32_t* Yi = part == 0 ? E.Yq : E.Yk) {       // Fork-M leaves: q / k as int32 [rows, C] too
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) { const int d = (wn * 4 + ni) * 8 + t4 * 2;
+                if (r0 < Mreal) *reinterpret_cast<int2*>(Yi + size_t(r0) * E.C + head * 64 + d) = make_int2(yv[ni][0], yv[ni][1]);
+                if (r1 < Mreal) *reinterpret_cast<int2*>(Yi + size_t(r1) * E.C + head * 64 + d) = make_int2(yv[ni][2], yv[ni][3]); }
+        }
         uint32_t m0v = 0, m1v = 0;
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) { m0v = max(m0v, max(uint32_t(yv[ni][0] < 0 ? -i64(yv[ni][0]) : yv[ni][0]), uint32_t(yv[ni][1] < 0 ? -i64(yv[ni][1]) : yv[ni][1]))); m1v = max(m1v, max(uint32_t(yv[ni][2] < 0 ? -i64(yv[ni][2]) : yv[ni][2]), uint32_t(yv[ni][3] < 0 ? -i64(yv[ni][3]) : yv[ni][3]))); }
@@ -277,6 +283,7 @@ __global__ void __launch_bounds__(NTHR, C::MINB) gemm_hl_k(const ASrc A, int Mre
                 int y0 = FAST ? epi1f(acc[0][mi][ni][2 * h], acc[1][mi][ni][2 * h], c0, er) : epi1(acc[0][mi][ni][2 * h], acc[1][mi][ni][2 * h], c0, er);
                 int y1 = FAST ? epi1f(acc[0][mi][ni][2 * h + 1], acc[1][mi][ni][2 * h + 1], c1, er) : epi1(acc[0][mi][ni][2 * h + 1], acc[1][mi][ni][2 * h + 1], c1, er);
                 if (EPI == EPI_PLAIN || EPI == EPI_GELU) {
+                    if (E.Y0) *reinterpret_cast<int2*>(E.Y0 + size_t(r) * ldy + n) = make_int2(y0, y1);
                     if (EPI == EPI_GELU) { y0 = int(sat32(rshr(i64(y0) * lut16i(y0, Lphi), 16))); y1 = int(sat32(rshr(i64(y1) * lut16i(y1, Lphi), 16))); }
                     int32_t* dst = Y + size_t(r) * ldy + n;
                     if (R) { const int2 rr = *reinterpret_cast<const int2*>(R + size_t(r) * ldy + n); y0 = int(sat32(i64(y0) + rr.x)); y1 = int(sat32(i64(y1) + rr.y)); }
@@ -291,6 +298,7 @@ __global__ void __launch_bounds__(NTHR, C::MINB) gemm_hl_k(const ASrc A, int Mre
                 } else {
                     const i64 ge = sat32(rshr(i64(y1) * lut16i(y1, Lphi), 16));
                     const int v = int(sat32(rshr(i64(y0) * ge, 16)));
+                    if (E.Ya) { const size_t o = size_t(r) * ldy + (n >> 1); E.Ya[o] = y0; E.Yg[o] = y1; E.Yge[o] = int(ge); }
                     Y[size_t(r) * ldy + (n >> 1)] = v;
                     if (E.rowmax) { const uint32_t m = uint32_t(v < 0 ? -i64(v) : v); if (h) mx1 = max(mx1, m); else mx0 = max(mx0, m); }
                 }
