@@ -6,6 +6,9 @@ that path with a **leaf-exact fast engine**: the miner's fused integer kernels n
 intermediate the fusion used to skip, and every one of the model's 9,415 node outputs is digested on the GPU
 into the consensus leaves while the inference runs.
 
+> **Linux only for now** (plain Linux, HiveOS, MMPOS, SMOS, Docker). There is no Windows build of 0.3.0 yet;
+> the 0.1.11 Windows build keeps working until height 15,000 and stops finding valid shares there.
+
 ## What is new
 
 - **Fast Fork-M mining.** On a payload-v3/v4 job every lane switches from the v2 engine to the leaf-exact
@@ -41,3 +44,10 @@ into the consensus leaves while the inference runs.
 - The pool protocol (v1.2, `r_hex` on shares) is unchanged from 0.2.0; pools that verified 0.2.0 shares
   accept 0.3.0 shares.
 - Windows: Linux first; the Windows build follows.
+
+## License
+
+The Suprnova Vela Source-Available License 1.0 is unchanged; prior published MIT grants through v0.1.4
+remain unaffected. Commercial or closed-source incorporation requires prior written permission from the
+owner; normal mining, including for profit, remains allowed. `LICENSE`, `NOTICE` and the third-party
+notices (`licenses/`) are included in every package.

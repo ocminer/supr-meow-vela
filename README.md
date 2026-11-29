@@ -32,10 +32,13 @@ components and models keep their own licenses.
 > **HiveOS / MMPOS / SMOS: works on older images since 0.1.8.** Linux packages up to 0.1.7 needed glibc 2.38 and
 > stopped with `version 'GLIBC_2.36' not found` / `'GLIBC_2.38' not found` on most mining OS images. From 0.1.8 the
 > Linux build runs on **Ubuntu 20.04 up to the latest release** (glibc 2.31+, OpenSSL built in), and the model
-> downloads automatically from suprnova.cc or Hugging Face. Update the custom miner to 0.1.11.
+> downloads automatically from suprnova.cc or Hugging Face.
+>
+> **Update to 0.3.0 before Vela mainnet height 15,000 (Fork-M).** Older versions stop finding valid shares at
+> that block. 0.3.0 is Linux only for now (HiveOS, MMPOS, SMOS, Docker); the Windows build follows.
 
-* `supr-meow-vela-0.1.11.tar.gz` — Linux x86-64 + bundled CUDA 13.3 runtime. One tarball serves **HiveOS** (`h-run.sh`), **MMPOS** (`mmpos-run.sh`) and **SMOS** (`smos-run.sh`) — extracts into `supr-meow-vela/`. For HiveOS use the [custom-miner setup instructions](docs/hiveos.md); for MMPOS/SMOS set `POOL_URL` and `WALLET` for the matching launcher. The model downloads automatically if it is not cached.
-* `supr-meow-vela-0.1.11-windows-x86_64.zip` — native **Windows** x64 build (no WSL/Docker). Edit `start.cmd` with your wallet and run it; the model downloads on first start. No TLS on Windows — use the plain-TCP port.
+* `supr-meow-vela-0.3.0.tar.gz` — Linux x86-64 + bundled CUDA 13 runtime and the Fork-M engine library. One tarball serves **HiveOS** (`h-run.sh`), **MMPOS** (`mmpos-run.sh`) and **SMOS** (`smos-run.sh`) — extracts into `supr-meow-vela/`. For HiveOS use the [custom-miner setup instructions](docs/hiveos.md); for MMPOS/SMOS set `POOL_URL` and `WALLET` for the matching launcher. The models download automatically if they are not cached.
+* `supr-meow-vela-0.1.11-windows-x86_64.zip` (release v0.1.11) — native **Windows** x64 build (no WSL/Docker). **Not Fork-M ready: it works only until height 15,000.** A Windows build of 0.3.0 follows. Edit `start.cmd` with your wallet and run it; the model downloads on first start. No TLS on Windows — use the plain-TCP port.
 * `sd-turbo-int.poisd` — the model (~1.2 GB), plus `SHA256SUMS`.
 
 The model's primary URL is `https://vela.suprnova.cc/dl/sd-turbo-int.poisd`;
@@ -57,7 +60,7 @@ can override the expected checksum for an explicitly selected model.
 
 ## HiveOS
 
-Use the **versioned** `supr-meow-vela-0.1.11.tar.gz` installation URL and the custom miner name **`supr-meow-vela`**. See [flight sheet fields, upgrade steps and troubleshooting](docs/hiveos.md). From 0.1.10 the model cache is `/hive/models/supr-meow-vela`, outside the configuration partition.
+Use the **versioned** `supr-meow-vela-0.3.0.tar.gz` installation URL and the custom miner name **`supr-meow-vela`**. See [flight sheet fields, upgrade steps and troubleshooting](docs/hiveos.md). From 0.1.10 the model cache is `/hive/models/supr-meow-vela`, outside the configuration partition.
 
 ## Fork-M / zkml-lite at height 15,000 (version 0.3.0)
 

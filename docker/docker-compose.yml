@@ -1,6 +1,6 @@
 services:
   miner:
-    image: ocminersupr/supr-meow-vela:0.1.10
+    image: ocminersupr/supr-meow-vela:0.3.0
     restart: unless-stopped
     deploy:
       resources:
