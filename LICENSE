@@ -1,5 +1,12 @@
-Suprnova Vela Source-Available License 1.0
-Effective for versions carrying this license from 2026-10-21
+Suprnova Vela Source-Available License 1.1
+Effective for versions carrying this license from 2026-12-26
+
+NOTICE: This source code must not be used in any closed-source or commercial
+product. That covers copying, porting, translating, or adapting it or parts of
+it (including its GPU kernels) into such a product, with or without a price,
+a developer fee, or a subscription. Written permission from ocminer / suprnova
+is required first. Mining with the unmodified miner, including for profit, is
+allowed. The full terms follow.
 
 Copyright (c) 2026 ocminer / suprnova. All rights reserved.
 
@@ -9,9 +16,13 @@ Copyright (c) 2026 ocminer / suprnova. All rights reserved.
 kernels, binaries, and accompanying materials supplied under this license.
 Separately licensed third-party components and models are excluded.
 
-A "Derivative Miner" is other mining or verification software that copies, adapts,
+A "Derivative Product" is any other software, library, service, firmware, or
+hardware product, of any kind, that copies, ports, translates, adapts,
 incorporates, or links to any substantial portion of the Software, including
-its source, compiled kernels, or other compiled code. Running or compiling the
+its source, compiled kernels, or other compiled code. A port or translation to
+another language, GPU platform, or instruction set is an adaptation, whether
+it is made by hand or with automated tools. A "Derivative Miner" is a
+Derivative Product used for mining or verification. Running or compiling the
 unmodified Software as permitted in section 2(a) does not create a Derivative
 Miner and is not subject to the commercial-incorporation restriction.
 
@@ -21,10 +32,15 @@ mandatory donation, subscription, royalty, or paid feature. Merely earning
 mining rewards by operating the Software as permitted in section 2 is not
 commercial exploitation of the Software for this definition.
 
+A "Commercial Product" is a Derivative Product that meets the same test. Every
+Commercial Miner is a Commercial Product.
+
 A "Closed-Source Miner" is a Derivative Miner for which the complete preferred
 source for modification, including changes and the scripts needed to build
 it, is not publicly available without charge under this license. Independent
 third-party dependencies may retain their own licenses and source locations.
+A "Closed-Source Product" is a Derivative Product for which the same is true.
+Every Closed-Source Miner is a Closed-Source Product.
 
 2. Permissions
 
@@ -36,7 +52,7 @@ Subject to the conditions below, you may:
 (c) redistribute unmodified copies without a software license charge, retaining
     this license, copyright notices, and third-party notices, and providing the
     corresponding source or a working public link to that exact source; and
-(d) develop, use, and distribute a non-commercial Derivative Miner whose complete
+(d) develop, use, and distribute a non-commercial Derivative Product whose complete
     corresponding source is publicly available under this same license. Mark
     modifications clearly and retain the original copyright and notices.
 
@@ -44,13 +60,14 @@ Subject to the conditions below, you may:
 
 Without prior written permission from ocminer / suprnova, you must not copy,
 adapt, incorporate, link, redistribute, or otherwise use the Software or any
-substantial portion of it to develop or operate a Commercial Miner or a
-Closed-Source Miner. Making source visible does not permit a Commercial Miner.
-Distributing a binary without charge does not permit a Closed-Source Miner.
-The private evaluation permission in section 2(b) does not permit deployment
-or distribution of a Commercial Miner or Closed-Source Miner.
+substantial portion of it to develop, operate, or distribute a Commercial
+Product or a Closed-Source Product. This includes Commercial Miners and
+Closed-Source Miners. Making source visible does not permit a Commercial
+Product. Distributing a binary without charge does not permit a Closed-Source
+Product. The private evaluation permission in section 2(b) does not permit
+deployment or distribution of a Commercial Product or Closed-Source Product.
 
-This restriction covers incorporation into another miner through source code,
+This restriction covers incorporation into another product through source code,
 libraries, compiled kernels, or other compiled components. It does not claim
 ownership of independently implemented protocols, mathematical ideas, or
 separately licensed third-party material.
@@ -69,6 +86,8 @@ Permissions under this license terminate if you violate its conditions.
 This license applies to versions distributed with it. It does not revoke,
 replace, or narrow permissions already granted for earlier copies under the
 MIT license. Releases through v0.1.4 retain the license distributed with them.
+Versions distributed with the Suprnova Vela Source-Available License 1.0 retain
+that license, which already prohibits commercial and closed-source miners.
 Third-party dependencies, bundled runtimes, and models retain their respective
 licenses; this license does not alter those terms.
 

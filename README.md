@@ -6,18 +6,19 @@ is a real inference, verified by the pool with the same engine in `--verify-serv
 
 ## License
 
-The current source uses the [Suprnova Vela Source-Available License 1.0](LICENSE).
+The current source uses the [Suprnova Vela Source-Available License 1.1](LICENSE).
 You may run the unmodified miner and verifier, including to earn mining rewards.
-**Using this code, its kernels, or other substantial portions in a commercial
-or closed-source miner requires prior written permission from ocminer / suprnova.**
-Permitted derivative miners must be non-commercial and publish their complete
+**This source code must not be used in any closed-source or commercial product**,
+in whole or in substantial part, including its GPU kernels and any port or
+translation of it, without prior written permission from ocminer / suprnova.
+Permitted derivative works must be non-commercial and publish their complete
 corresponding source under the same license. See LICENSE for the full terms.
 
 This is source-available software, not MIT-licensed or OSI-approved open-source
-software. The change applies to versions carrying the new license from
-2026-10-21. Previously published releases through **v0.1.4 remain under their
-original MIT license**; their existing permissions are not revoked. Third-party
-components and models keep their own licenses.
+software. License 1.1 applies to versions carrying it from 2026-12-26. Versions
+published with License 1.0 keep that license, and releases through **v0.1.4 remain
+under their original MIT license**; permissions already granted are not revoked.
+Third-party components and models keep their own licenses.
 
 ## Features
 

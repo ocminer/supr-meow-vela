@@ -3,7 +3,7 @@
 Before publishing source or binaries:
 
 - Read `LICENSE` and `NOTICE` from the exact source commit being released.
-  Current project code uses the Suprnova Vela Source-Available License 1.0.
+  Current project code uses the Suprnova Vela Source-Available License 1.1.
   Do not substitute MIT or another license that permits commercial or
   closed-source derivative miners without an explicit owner instruction.
 - Check that the release notes identify the applicable project license and
