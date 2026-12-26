@@ -17,6 +17,7 @@ SHA = hashlib.sha256(MODEL).hexdigest()
 PRIMARY = 'https://vela.suprnova.cc/dl/sd-turbo-int.poisd'
 MIRROR = 'https://www.suprnova.cc/dl/sd-turbo-int.poisd'
 HF = 'https://huggingface.co/valereseach/vela-sd-turbo-int-v2/resolve/main/sd-turbo-int.poisd'
+VIR = 'https://vela.suprnova.cc/dl/sd-turbo-int.vir'
 # HiveOS images based on Ubuntu 18.04 ship curl 7.58, which exits 2 on any
 # option added later (e.g. --no-progress-meter, curl 7.67). The fixture curl
 # rejects these the same way so launchers must stay compatible.
@@ -32,12 +33,14 @@ class DownloadTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.requests = []
-        self.routes = {'/primary': MODEL, '/mirror': MODEL, '/hf': MODEL, '/custom': MODEL}
+        self.routes = {'/primary': MODEL, '/mirror': MODEL, '/hf': MODEL, '/custom': MODEL, '/vir': MODEL}
         owner = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                owner.requests.append(self.path)
+                # The second model has one source; only the first model's sources are recorded.
+                if self.path != '/vir':
+                    owner.requests.append(self.path)
                 data = owner.routes.get(self.path)
                 self.send_response(200 if data is not None else 404)
                 data = data if data is not None else b'not found'
@@ -67,11 +70,11 @@ class DownloadTests(unittest.TestCase):
         self.cached = self.cache/'sd-turbo-int.poisd'
         bindir = self.root/'bin'
         bindir.mkdir()
-        # Redirect only the two built-in URLs to local fixtures. All transfers
+        # Redirect only the built-in URLs to local fixtures. All transfers
         # still use the real curl and checksum tools, including HTTP failures.
         wrapper = bindir/'curl'
         wrapper.write_text('#!/usr/bin/env python3\nimport os,sys\n'
-            f'mapping={json.dumps({PRIMARY:self.base+"/primary", MIRROR:self.base+"/mirror", HF:self.base+"/hf"})}\n'
+            f'mapping={json.dumps({PRIMARY:self.base+"/primary", MIRROR:self.base+"/mirror", HF:self.base+"/hf", VIR:self.base+"/vir"})}\n'
             f'newer={NEWER_CURL_OPTIONS!r}\n'
             'bad=[a for a in sys.argv[1:] if a in newer]\n'
             'if bad: sys.stderr.write("curl: option "+bad[0]+": is unknown\\n"); sys.exit(2)\n'
@@ -79,10 +82,10 @@ class DownloadTests(unittest.TestCase):
             f'os.execv({shutil.which("curl")!r}, ["curl"]+args)\n')
         wrapper.chmod(0o755)
         self.env = {k:v for k,v in os.environ.items()
-                    if not k.startswith('MODEL_') and k not in ['EXTRA_ARGS', 'TLS']}
+                    if not k.startswith(('MODEL_', 'VIR_')) and k not in ['EXTRA_ARGS', 'TLS']}
         self.env.update(PATH=str(bindir)+os.pathsep+os.environ['PATH'],
                         POOL_URL='fixture:1', WALLET='fixture',
-                        MODEL_DIR=str(self.cache), MODEL_SHA256=SHA)
+                        MODEL_DIR=str(self.cache), MODEL_SHA256=SHA, VIR_SHA256=SHA)
 
     def stop_server(self):
         self.server.shutdown()
