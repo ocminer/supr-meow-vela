@@ -119,11 +119,14 @@ __device__ __forceinline__ int score_u(int hh, int T, int sh, int cls) {
     return score(hh, T, sh);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
-constexpr int ATTN_P01_MIN_BLOCKS = 4;
+#ifndef MEOW_ATTN_P01_MINB
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+#define MEOW_ATTN_P01_MINB 4
 #else
-constexpr int ATTN_P01_MIN_BLOCKS = 3;
+#define MEOW_ATTN_P01_MINB 3
 #endif
+#endif
+constexpr int ATTN_P01_MIN_BLOCKS = MEOW_ATTN_P01_MINB;
 template <int PASS, bool Unmasked, bool CompactP1 = false>
 __global__ void __launch_bounds__(NTHR, (TQ == 64 ? (PASS == 2 ? 2 : ATTN_P01_MIN_BLOCKS) : 1)) attn_pass_k(
     const int8_t* __restrict__ qhi, const int8_t* __restrict__ qlo, const int32_t* __restrict__ eq, const i64* __restrict__ qhs, const i64* __restrict__ qls,
@@ -192,6 +195,7 @@ __global__ void __launch_bounds__(NTHR, (TQ == 64 ? (PASS == 2 ? 2 : ATTN_P01_MI
         if (kt + 1 < nTiles) { loadK(buf ^ 1, kt + 1); cp_commit(); }
         const int8_t* Kh = S.khi[buf]; const int8_t* Kl = S.klo[buf]; const int32_t* Ke = S.ek[buf];
         bool anyHi = false;                                      // pass 2: P >= 256 somewhere in this warp's (16 rows x 32 keys) P block
+        bool anyLo = false;                                      // pass 2: P & 255 != 0 somewhere in this warp's (16 rows x 32 keys) P block
         const bool fullTile = Unmasked || ((k0 + TK <= Tk) && !causal);       // no per-element validity checks needed
         // Warp-uniform shift class of this tile: every (row, key) pair this warp scores has sh = 19 - eq - ek in one of the score() ranges,
         // so the per-element branches in score() become uniform. Each thread owns rows row0/row1 and keys kh*32 + nt8*8 + t4*2 + {0,1}.
@@ -216,7 +220,7 @@ __global__ void __launch_bounds__(NTHR, (TQ == 64 ? (PASS == 2 ? 2 : ATTN_P01_MI
 #else
         constexpr int NU = 2;
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
         auto scoreBlock = [&](auto tag) {
             constexpr int scoreClass = decltype(tag)::value;
 #else
@@ -259,13 +263,7 @@ __global__ void __launch_bounds__(NTHR, (TQ == 64 ? (PASS == 2 ? 2 : ATTN_P01_MI
                             const unsigned rlo = r1 ? r1lo : r0lo, rhi = r1 ? r1hi : r0hi;
                             // P = (E*r + 2^46) >> 47. r = floor(2^62 / sumE) and sumE >= max E, so normally r < 2^33 (rhi <= 1): the low word of
                             // E*r never reaches bit 46, hence P = (hi32(E*rlo) + E*rhi + 2^14) >> 15 in 32-bit arithmetic (E <= 2^30, no overflow).
-                            unsigned Pp;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
-                            Pp = probability_round(unsigned(E), rlo, rhi);
-#else
-                            if (rhi <= 1u) { const unsigned hi = __umulhi(unsigned(E), rlo) + unsigned(E) * rhi; Pp = (hi + (1u << 14)) >> 15; }
-                            else { unsigned long long prod = (unsigned long long)unsigned(E) * rlo + ((unsigned long long)(unsigned(E) * rhi) << 32); Pp = unsigned((prod + (1ull << 46)) >> 47); }
-#endif
+                            const unsigned Pp = probability_round(unsigned(E), rlo, rhi);
                             const int P = Pp > 32767u ? 32767 : int(Pp);
                             ph[j] = P >> 8; pl[j] = P & 255;                     // both planes unsigned: P = 256*ph + pl
                             if (r1) { phs_t1 += ph[j]; pls_t1 += pl[j]; } else { phs_t0 += ph[j]; pls_t0 += pl[j]; }
@@ -276,6 +274,7 @@ __global__ void __launch_bounds__(NTHR, (TQ == 64 ? (PASS == 2 ? 2 : ATTN_P01_MI
                 else if (PASS == 2) {
                     phs0 += phs_t0; pls0 += pls_t0; phs1 += phs_t1; pls1 += pls_t1;
                     anyHi |= (ph[0] | ph[1] | ph[2] | ph[3]) != 0;
+                    anyLo |= (pl[0] | pl[1] | pl[2] | pl[3]) != 0;
                     const int c = kb + t4 * 2; const int o0 = pswz(row0, c), o1 = pswz(row1, c);
                     *reinterpret_cast<uint16_t*>(S.u.p2.phi + o0) = uint16_t(uint8_t(ph[0]) | (uint16_t(uint8_t(ph[1])) << 8));
                     *reinterpret_cast<uint16_t*>(S.u.p2.plo + o0) = uint16_t(uint8_t(pl[0]) | (uint16_t(uint8_t(pl[1])) << 8));
@@ -284,7 +283,7 @@ __global__ void __launch_bounds__(NTHR, (TQ == 64 ? (PASS == 2 ? 2 : ATTN_P01_MI
                 }
             }
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
         };
         if (cls == 0) scoreBlock(std::integral_constant<int, 0>{});
         else if (cls == 1) scoreBlock(std::integral_constant<int, 1>{});
@@ -294,21 +293,25 @@ __global__ void __launch_bounds__(NTHR, (TQ == 64 ? (PASS == 2 ? 2 : ATTN_P01_MI
         }
 #endif
         if (PASS == 2) {
-            // this warp wrote P for rows rw*16.. and keys kh*32..+31 of the tile: publish whether any P >= 256 there
-            if (__any_sync(0xffffffffu, anyHi)) { if (lane == 0) S.u.p2.pflag[rw][kh] = 1; } else if (lane == 0) S.u.p2.pflag[rw][kh] = 0;
-            cp_wait<0>();                                        // V(kt) (and K(kt+1)) landed
-            __syncthreads();                                     // P tile + flags complete, V visible
+            // bit 0 = any loPlane nonzero, bit 1 = any hiPlane nonzero (skip entire ks half when P == 0 everywhere!)
+            const int pm = (__any_sync(0xffffffffu, anyLo) ? 1 : 0) | (__any_sync(0xffffffffu, anyHi) ? 2 : 0);
+            if (lane == 0) S.u.p2.pflag[rw][kh] = pm;
+            if (kt + 1 < nTiles) cp_wait<1>(); else cp_wait<0>();   // wait ONLY for V(kt); K(kt+1) stays in flight during PV!
+            __syncthreads();                                        // P tile + flags complete, V visible
             for (int ks = 0; ks < 2; ++ks) {
+                const int pmask = S.u.p2.pflag[rw][ks];             // warp-uniform
+                if (!pmask) continue;                               // entire 16x32 P block is zero -> skip ldm4 + 8x mma
+                const bool loPlane = (pmask & 1) != 0;
+                const bool hiPlane = (pmask & 2) != 0;
                 // A fragments of P: matrices 0/1 = rows +0/+8 at keys ks*32+0..15, 2/3 = same rows at keys +16
                 const int prow = rw * 16 + (lm & 1) * 8 + lr, pkey = ks * 32 + (lm >> 1) * 16;
-                const bool hiPlane = S.u.p2.pflag[rw][ks] != 0;       // warp-uniform
                 uint32_t pa_h[4], pa_l[4];
-                ldm4(pa_l, S.u.p2.plo + pswz(prow, pkey));
+                if (loPlane) ldm4(pa_l, S.u.p2.plo + pswz(prow, pkey));
                 if (hiPlane) ldm4(pa_h, S.u.p2.phi + pswz(prow, pkey));
                 for (int nd = 0; nd < 4; ++nd) {
                     uint32_t vf[4];      // {vh0, vh1, vl0, vl1}
                     ldm4(vf, (lm < 2 ? S.u.p2.vhi : S.u.p2.vlo) + kswz(kh * 32 + nd * 8 + lr, ks * 2 + (lm & 1)));
-                    mma_u8s8(accH[nd], pa_l, vf[0], vf[1]); mma_u8s8(accL[nd], pa_l, vf[2], vf[3]);
+                    if (loPlane) { mma_u8s8(accH[nd], pa_l, vf[0], vf[1]); mma_u8s8(accL[nd], pa_l, vf[2], vf[3]); }
                     if (hiPlane) {       // P >= 256 somewhere in this 16x32 block: add the hi plane, folded as 256 * (ph . v)
                         int32_t th[4] = {0, 0, 0, 0}, tl[4] = {0, 0, 0, 0};
                         mma_s8(th, pa_h, vf[0], vf[1]); mma_s8(tl, pa_h, vf[2], vf[3]);
@@ -507,7 +510,7 @@ __global__ void __launch_bounds__(NTHR, 2) attn_small_k(
     #pragma unroll
     for (int t = 0; t < 2; ++t) {
         if (t >= nT) break;
-        bool anyHi = false;
+        bool anyHi = false, anyLo = false;
         #pragma unroll
         for (int nt8 = 0; nt8 < 4; ++nt8) {
             const int kb = (kh * 4 + nt8) * 8;
@@ -518,38 +521,37 @@ __global__ void __launch_bounds__(NTHR, 2) attn_small_k(
                 const unsigned z = validAt(t, nt8, j) ? unsigned(r1 ? mxr1 : mxr0) - unsigned(sc[t][nt8][j]) : 0xffffffffu;
                 const int E = lutexp32(z, S.lexp);
                 const unsigned rlo = r1 ? r1lo : r0lo, rhi = r1 ? r1hi : r0hi;
-                unsigned Pp;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
-                Pp = probability_round(unsigned(E), rlo, rhi);
-#else
-                if (rhi <= 1u) { const unsigned hi = __umulhi(unsigned(E), rlo) + unsigned(E) * rhi; Pp = (hi + (1u << 14)) >> 15; }
-                else { unsigned long long prod = (unsigned long long)unsigned(E) * rlo + ((unsigned long long)(unsigned(E) * rhi) << 32); Pp = unsigned((prod + (1ull << 46)) >> 47); }
-#endif
+                const unsigned Pp = probability_round(unsigned(E), rlo, rhi);
                 const int P = Pp > 32767u ? 32767 : int(Pp);
                 ph[j] = P >> 8; pl[j] = P & 255;
                 if (r1) { phs1 += ph[j]; pls1 += pl[j]; } else { phs0 += ph[j]; pls0 += pl[j]; }
             }
             anyHi |= (ph[0] | ph[1] | ph[2] | ph[3]) != 0;
+            anyLo |= (pl[0] | pl[1] | pl[2] | pl[3]) != 0;
             const int c = kb + t4 * 2; const int o0 = pswz(row0, c), o1 = pswz(row1, c);
             *reinterpret_cast<uint16_t*>(S.phi + o0) = uint16_t(uint8_t(ph[0]) | (uint16_t(uint8_t(ph[1])) << 8));
             *reinterpret_cast<uint16_t*>(S.plo + o0) = uint16_t(uint8_t(pl[0]) | (uint16_t(uint8_t(pl[1])) << 8));
             *reinterpret_cast<uint16_t*>(S.phi + o1) = uint16_t(uint8_t(ph[2]) | (uint16_t(uint8_t(ph[3])) << 8));
             *reinterpret_cast<uint16_t*>(S.plo + o1) = uint16_t(uint8_t(pl[2]) | (uint16_t(uint8_t(pl[3])) << 8));
         }
-        if (__any_sync(0xffffffffu, anyHi)) { if (lane == 0) S.pflag[rw][kh] = 1; } else if (lane == 0) S.pflag[rw][kh] = 0;
+        { const int pm = (__any_sync(0xffffffffu, anyLo) ? 1 : 0) | (__any_sync(0xffffffffu, anyHi) ? 2 : 0);
+          if (lane == 0) S.pflag[rw][kh] = pm; }
         cp_wait<0>();                                                       // V tiles landed (first iteration)
         __syncthreads();                                                    // P tile + flags complete, V visible
         const int8_t* Vh = S.khi[t]; const int8_t* Vl = S.klo[t];
         for (int ks = 0; ks < 2; ++ks) {
+            const int pmask = S.pflag[rw][ks];
+            if (!pmask) continue;
+            const bool loPlane = (pmask & 1) != 0;
+            const bool hiPlane = (pmask & 2) != 0;
             const int prow = rw * 16 + (lm & 1) * 8 + lr, pkey = ks * 32 + (lm >> 1) * 16;
-            const bool hiPlane = S.pflag[rw][ks] != 0;
             uint32_t pa_h[4], pa_l[4];
-            ldm4(pa_l, S.plo + pswz(prow, pkey));
+            if (loPlane) ldm4(pa_l, S.plo + pswz(prow, pkey));
             if (hiPlane) ldm4(pa_h, S.phi + pswz(prow, pkey));
             for (int nd = 0; nd < 4; ++nd) {
                 uint32_t vf[4];
                 ldm4(vf, (lm < 2 ? Vh : Vl) + kswz(kh * 32 + nd * 8 + lr, ks * 2 + (lm & 1)));
-                mma_u8s8(accH[nd], pa_l, vf[0], vf[1]); mma_u8s8(accL[nd], pa_l, vf[2], vf[3]);
+                if (loPlane) { mma_u8s8(accH[nd], pa_l, vf[0], vf[1]); mma_u8s8(accL[nd], pa_l, vf[2], vf[3]); }
                 if (hiPlane) {
                     int32_t th[4] = {0, 0, 0, 0}, tl[4] = {0, 0, 0, 0};
                     mma_s8(th, pa_h, vf[0], vf[1]); mma_s8(tl, pa_h, vf[2], vf[3]);
@@ -608,8 +610,8 @@ void k_fused_attention(cudaStream_t st, const int8_t* qhi, const int8_t* qlo, co
     if (attrDevice != device) {
         cudaDeviceProp prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
-        specializeUnmasked = (prop.major == 8 && (prop.minor == 6 || prop.minor == 9)) || prop.major == 12;
-        compactPass1 = prop.major == 8 && prop.minor == 6;
+        specializeUnmasked = prop.major >= 8;
+        compactPass1 = (prop.major == 8 && (prop.minor == 6 || prop.minor == 9)) || prop.major >= 12;
         CUDA_CHECK(cudaFuncSetAttribute(attn_pass_k<0, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SMEM0)));
         CUDA_CHECK(cudaFuncSetAttribute(attn_pass_k<0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SMEM0)));
         CUDA_CHECK(cudaFuncSetAttribute(attn_pass_k<1, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SMEM1)));

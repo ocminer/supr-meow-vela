@@ -66,6 +66,12 @@ if [[ -n ${VELA_SRC:-} ]]; then
   VELAPOI_ARGS=( -DMEOW_VELAPOI_DIR="$VELA_SRC" -DMEOW_VELAPOI_LIB="$VB/lib/libvelapoi.so" )
 fi
 
+# Or reuse a libvelapoi.so already built with this toolchain (consensus engine unchanged): VELAPOI_PREBUILT=<file>
+# VELAPOI_INCLUDE=<tree with src/zkml_lite/velapoi.h>
+if [[ -z ${VELA_SRC:-} && -n ${VELAPOI_PREBUILT:-} ]]; then
+  VELAPOI_ARGS=( -DMEOW_VELAPOI_DIR="${VELAPOI_INCLUDE:?}" -DMEOW_VELAPOI_LIB="$VELAPOI_PREBUILT" )
+fi
+
 # rpath-link + allow-shlib-undefined: libcudart/libcublasLt resolve their own
 # libstdc++/libgcc_s/glibc symbols on the target system at run time.
 cmake -S "$SRC" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release "${VELAPOI_ARGS[@]}" \

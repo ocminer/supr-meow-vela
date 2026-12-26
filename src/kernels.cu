@@ -34,8 +34,13 @@ struct UMaxOp { __device__ u32 operator()(u32 v) const { return warp_umax(v); } 
 
 __device__ __forceinline__ u32 iabs32(int v) { return v < 0 ? u32(-i64(v)) : u32(v); }
 __device__ __forceinline__ int epi1v(int chi, int clo, const int4 c, int er) {
-    i64 acc = 256LL * chi + clo + 128LL * c.w;
-    return int(sat32(rshr(acc * c.x, c.y - er) + c.z));
+    const i64 acc = 256LL * chi + clo + 128LL * c.w;
+    const int s = c.y - er;
+    if (s >= 1 && s <= 62) {
+        const i64 t = (acc * i64(c.x) + (1LL << (s - 1))) >> s;
+        return int(sat32(sat32(t) + c.z));
+    }
+    return int(sat32(rshr(acc * c.x, s) + c.z));
 }
 
 // ---------------------------------------------------------------- quantisation of GEMM A operands
@@ -78,7 +83,13 @@ __global__ void epilogue_k(const int32_t* __restrict__ Chi, const int32_t* __res
     if (GN) { gnacc_init(acc); __syncthreads(); }
     int r = 0, n = 0; int4 y = make_int4(0, 0, 0, 0);
     if (live) {
-        r = int(idx / tpr); n = int(idx - size_t(r) * tpr) * 4;
+        if (size_t(M) * tpr <= 0xffffffffull) {
+            const u32 idx32 = u32(idx);
+            const u32 r32 = idx32 / u32(tpr);
+            r = int(r32); n = int(idx32 - r32 * u32(tpr)) * 4;
+        } else {
+            r = int(idx / tpr); n = int(idx - size_t(r) * tpr) * 4;
+        }
         const int er = e[r];
         const int4 h = *reinterpret_cast<const int4*>(Chi + size_t(r) * ldc + n), l = *reinterpret_cast<const int4*>(Clo + size_t(r) * ldc + n);
         y.x = epi1v(h.x, l.x, cst[n], er); y.y = epi1v(h.y, l.y, cst[n + 1], er); y.z = epi1v(h.z, l.z, cst[n + 2], er); y.w = epi1v(h.w, l.w, cst[n + 3], er);
@@ -172,6 +183,92 @@ __global__ void im2col3_k(const int32_t* __restrict__ X, const u32* __restrict__
 
 // ---------------------------------------------------------------- GroupNorm (NHWC, stats via atomics)
 __global__ void gn_init_k(GnStat* gs, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { gs[i].sum = 0; gs[i].mn = INT_MAX; gs[i].mx = INT_MIN; gs[i].ss = 0; } }
+// Row-coalesced GroupNorm stats1 (groups == 32, C % (32*VEC) == 0).
+// Each thread owns one fixed VEC-wide channel slice across t in [t0, t1) -> 100% coalesced row loads,
+// zero branches/divisions/smem in the main loop, single smem reduction at the end of the block.
+template <int VEC>
+__global__ void gn_stats1_vec_k(const int32_t* __restrict__ X, int T, int C, GnStat* __restrict__ gs) {
+    __shared__ GnAccSm acc;
+    const int tid = threadIdx.x;
+    const int b = blockIdx.y;
+    const int cv = blockIdx.z * blockDim.x + tid;       // vector index along C (0 .. C/VEC - 1)
+    const int c = cv * VEC;
+    const int cg = C >> 5;
+    const int g = c / cg;
+    const int splits = gridDim.x;
+    const int per = (T + splits - 1) / splits;
+    const int t0 = blockIdx.x * per;
+    const int t1 = min(T, t0 + per);
+    const int32_t* xp = X + (size_t(b) * T + t0) * C + c;
+    i64 sum = 0; int mn = INT_MAX, mx = INT_MIN;
+    for (int t = t0; t < t1; ++t, xp += C) {
+        if constexpr (VEC == 4) {
+            const int4 v = *reinterpret_cast<const int4*>(xp);
+            sum += i64(v.x) + i64(v.y) + i64(v.z) + i64(v.w);
+            mn = min(mn, min(min(v.x, v.y), min(v.z, v.w)));
+            mx = max(mx, max(max(v.x, v.y), max(v.z, v.w)));
+        } else {
+            const int2 v = *reinterpret_cast<const int2*>(xp);
+            sum += i64(v.x) + i64(v.y);
+            mn = min(mn, min(v.x, v.y));
+            mx = max(mx, max(v.x, v.y));
+        }
+    }
+    gnacc_init(acc);
+    __syncthreads();
+    if (t0 < t1) {
+        atomicAdd((unsigned long long*)&acc.sum[g], (unsigned long long)sum);
+        atomicMin(&acc.mn[g], mn);
+        atomicMax(&acc.mx[g], mx);
+    }
+    __syncthreads();
+    gnacc_flush(acc, gs, b);
+}
+__device__ __forceinline__ i64 gn_sq1(int val, i64 mean, int e) {
+    const i64 d = i64(val) - mean;
+    const i64 dd = e ? ((d >> e) + ((d >> (e - 1)) & 1)) : d;
+    return dd * dd;
+}
+// Row-coalesced GroupNorm stats2 (groups == 32, C % (32*VEC) == 0).
+template <int VEC>
+__global__ void gn_stats2_vec_k(const int32_t* __restrict__ X, int T, int C, GnStat* __restrict__ gs) {
+    __shared__ i64 s_mean[32];
+    __shared__ int s_e[32];
+    __shared__ unsigned long long s_ss[32];
+    const int tid = threadIdx.x;
+    const int b = blockIdx.y;
+    if (tid < 32) {
+        const GnStat st = gs[b * 32 + tid];
+        s_mean[tid] = st.mean;
+        s_e[tid] = st.e;
+        s_ss[tid] = 0ull;
+    }
+    __syncthreads();
+    const int cv = blockIdx.z * blockDim.x + tid;
+    const int c = cv * VEC;
+    const int cg = C >> 5;
+    const int g = c / cg;
+    const i64 mean = s_mean[g];
+    const int e = s_e[g];
+    const int splits = gridDim.x;
+    const int per = (T + splits - 1) / splits;
+    const int t0 = blockIdx.x * per;
+    const int t1 = min(T, t0 + per);
+    const int32_t* xp = X + (size_t(b) * T + t0) * C + c;
+    i64 ss = 0;
+    for (int t = t0; t < t1; ++t, xp += C) {
+        if constexpr (VEC == 4) {
+            const int4 v = *reinterpret_cast<const int4*>(xp);
+            ss += gn_sq1(v.x, mean, e) + gn_sq1(v.y, mean, e) + gn_sq1(v.z, mean, e) + gn_sq1(v.w, mean, e);
+        } else {
+            const int2 v = *reinterpret_cast<const int2*>(xp);
+            ss += gn_sq1(v.x, mean, e) + gn_sq1(v.y, mean, e);
+        }
+    }
+    if (t0 < t1 && ss) atomicAdd(&s_ss[g], (unsigned long long)ss);
+    __syncthreads();
+    if (tid < 32 && s_ss[tid]) atomicAdd((unsigned long long*)&gs[b * 32 + tid].ss, s_ss[tid]);
+}
 // grid (groups, B, splits)
 __global__ void gn_stats1_k(const int32_t* __restrict__ X, int T, int C, int groups, GnStat* gs) {
     __shared__ i64 sh[32];
@@ -209,6 +306,7 @@ __global__ void gn_fin2_k(GnStat* gs, int cnt, i64 n, i64 den) {
     int sh = 32 - 2 * s.e; i64 one = sh >= 0 ? (1LL << sh) : 0;
     i64 eps = floor_div(one + den / 2, den);
     s.sd = isqrt_i64((var + eps) << 16);
+    s.inv = s.sd > 0 ? (~0ull / (unsigned long long)(2 * s.sd)) : 0ull;
     gs[i] = s;
 }
 __global__ void gn_apply_k(const int32_t* __restrict__ X, int B, int T, int C, int groups, const GnStat* __restrict__ gs, const i64* __restrict__ g, const i64* __restrict__ beta, int32_t* __restrict__ Y) {
@@ -350,7 +448,7 @@ template <int R4> __device__ __forceinline__ void quant_row_out_w4_regs(const in
 }
 template <int R4>
 __global__ void lnorm_qw_k(const int32_t* __restrict__ X, int M, int C, const int32_t* __restrict__ g, const int32_t* __restrict__ beta, i64 den, int8_t* __restrict__ hi, int8_t* __restrict__ lo, int32_t* __restrict__ e, int Kp, int32_t* __restrict__ Y0) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
     const int lane = threadIdx.x & 31; const size_t row = size_t(blockIdx.x) * 8 + (threadIdx.x >> 5);
     if (row >= size_t(M)) return;
@@ -371,10 +469,18 @@ __global__ void lnorm_qw_k(const int32_t* __restrict__ X, int M, int C, const in
     #pragma unroll
     for (int j = 0; j < 4 * R4; ++j) if (j < 4 * cnt) { i64 dd = rshr(i64(v[j]) - mean, ex); ss += dd * dd; }
     ss = warp_sum(ss);
-    const i64 var = floor_div(ss, n);
-    const int shb = 32 - 2 * ex; const i64 one = shb >= 0 ? (1LL << shb) : 0;
-    const i64 eps = floor_div(one + den / 2, den);
-    const i64 sd = isqrt_i64((var + eps) << 16), sd2 = 2 * sd; const i64 sc = 1LL << (24 - ex); const unsigned long long inv = ~0ull / (unsigned long long)sd2;
+    // Compute isqrt_i64 and 64-bit reciprocal once on lane 0 and broadcast to the warp (32x less scalar work).
+    i64 sd = 0; unsigned long long inv = 0;
+    if (lane == 0) {
+        const i64 var = floor_div(ss, n);
+        const int shb = 32 - 2 * ex; const i64 one = shb >= 0 ? (1LL << shb) : 0;
+        const i64 eps = floor_div(one + den / 2, den);
+        sd = isqrt_i64((var + eps) << 16);
+        inv = ~0ull / (unsigned long long)(2 * sd);
+    }
+    sd = __shfl_sync(0xffffffffu, sd, 0);
+    inv = __shfl_sync(0xffffffffu, inv, 0);
+    const i64 sd2 = 2 * sd; const i64 sc = 1LL << (24 - ex);
     #pragma unroll
     for (int j = 0; j < R4; ++j) if (j < cnt) {
         const int c = (lane + 32 * j) * 4;
@@ -423,32 +529,78 @@ __global__ void lnorm_qw_k(const int32_t* __restrict__ X, int M, int C, const in
 template <int R4>
 __global__ void gn_apply_roww_k(const int32_t* __restrict__ X, size_t M, int T, int C, int groups, const GnStat* __restrict__ gs, const int32_t* __restrict__ g, const int32_t* __restrict__ beta, const int32_t* __restrict__ Lsig,
                                 int32_t* __restrict__ Y, u32* __restrict__ pm, int8_t* __restrict__ hi, int8_t* __restrict__ lo, int32_t* __restrict__ e, int Kp, int32_t* __restrict__ Y0) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ >= 1200)
-
-    __shared__ GnStat sgs[8][32]; __shared__ unsigned long long sinv[8][32];
+    // Compact smem (1 KB when all 8 warps share one sample T%8==0, else 8 KB) using precomputed GnStat::inv (zero 64-bit udivs here!).
+    __shared__ i64 smean[8][32];
+    __shared__ i64 ssd[8][32];
+    __shared__ unsigned long long sinv[8][32];
+    __shared__ int se[8][32];
     const int lane = threadIdx.x & 31; const int wrow = threadIdx.x >> 5; const size_t row = size_t(blockIdx.x) * 8 + wrow;
-    const int b = int(row / T); const int cg = C / groups; const float icg = 1.0f / float(cg);
-    if (row < M) { sgs[wrow][lane] = gs[b * groups + lane]; sinv[wrow][lane] = ~0ull / (unsigned long long)(2 * sgs[wrow][lane].sd); }
-    __syncwarp();
+    const bool oneSample = ((T & 7) == 0);
+    const int sidx = oneSample ? 0 : wrow;
+    if (oneSample) {
+        if (threadIdx.x < 32) {
+            const int b0 = int((size_t(blockIdx.x) * 8) / T);
+            if (size_t(blockIdx.x) * 8 < M) {
+                const GnStat st = gs[b0 * groups + threadIdx.x];
+                smean[0][threadIdx.x] = st.mean;
+                ssd[0][threadIdx.x] = st.sd;
+                sinv[0][threadIdx.x] = st.inv ? st.inv : (~0ull / (unsigned long long)(2 * st.sd));
+                se[0][threadIdx.x] = st.e;
+            }
+        }
+        __syncthreads();
+    } else {
+        if (row < M) {
+            const int b = int(row / T);
+            const GnStat st = gs[b * groups + lane];
+            smean[wrow][lane] = st.mean;
+            ssd[wrow][lane] = st.sd;
+            sinv[wrow][lane] = st.inv ? st.inv : (~0ull / (unsigned long long)(2 * st.sd));
+            se[wrow][lane] = st.e;
+        }
+        __syncwarp();
+    }
     if (row >= M) return;
+    const int cg = C / groups; const float icg = 1.0f / float(cg);
+    const bool cg4 = ((cg & 3) == 0);
     const int32_t* x = X + row * C; const int C4 = C >> 2;
     int v[4 * R4]; int cnt = 0; u32 m = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     #pragma unroll
     for (int j = 0; j < R4; ++j) if (lane + 32 * j < C4) {
         const int c4 = lane + 32 * j; ++cnt;
         const int c = c4 * 4;
         const int4 t = *reinterpret_cast<const int4*>(x + c), gg = *reinterpret_cast<const int4*>(g + c), bb = *reinterpret_cast<const int4*>(beta + c);
         const int xv[4] = {t.x, t.y, t.z, t.w}, gv[4] = {gg.x, gg.y, gg.z, gg.w}, bv[4] = {bb.x, bb.y, bb.z, bb.w};
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int gi = int((float(c + k) + 0.5f) * icg); const GnStat& st = sgs[wrow][gi];
-            i64 d = i64(xv[k]) - st.mean;
-            i64 yy = floor_div_i(d * (1LL << (24 - st.e)) * 2 + st.sd, 2 * st.sd, sinv[wrow][gi]);
-            i64 y = sat32(rshr(yy * gv[k], 16) + bv[k]);
-            if (Y0) Y0[row * C + c + k] = int(y);
-            if (Lsig) y = sat32(rshr(y * lut16i(y, Lsig), 16));
-            v[4 * j + k] = int(y); m = max(m, iabs32(int(y)));
+        int y0v[4];
+        if (cg4) {
+            const int gi = int((float(c) + 0.5f) * icg);
+            const i64 mean = smean[sidx][gi], sd = ssd[sidx][gi], sd2 = 2 * sd;
+            const unsigned long long inv = sinv[sidx][gi];
+            const i64 sc2 = 1LL << (25 - se[sidx][gi]);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                i64 d = i64(xv[k]) - mean;
+                i64 yy = floor_div_i(d * sc2 + sd, sd2, inv);
+                i64 y = sat32(rshr(yy * gv[k], 16) + bv[k]);
+                y0v[k] = int(y);
+                if (Lsig) y = sat32(rshr(y * lut16i(y, Lsig), 16));
+                v[4 * j + k] = int(y); m = max(m, iabs32(int(y)));
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int gi = int((float(c + k) + 0.5f) * icg);
+                const i64 mean = smean[sidx][gi], sd = ssd[sidx][gi];
+                i64 d = i64(xv[k]) - mean;
+                i64 yy = floor_div_i(d * (1LL << (25 - se[sidx][gi])) + sd, 2 * sd, sinv[sidx][gi]);
+                i64 y = sat32(rshr(yy * gv[k], 16) + bv[k]);
+                y0v[k] = int(y);
+                if (Lsig) y = sat32(rshr(y * lut16i(y, Lsig), 16));
+                v[4 * j + k] = int(y); m = max(m, iabs32(int(y)));
+            }
         }
+        if (Y0) *reinterpret_cast<int4*>(Y0 + row * C + c) = make_int4(y0v[0], y0v[1], y0v[2], y0v[3]);
     }
     if (hi) { quant_row_out_w4_regs<R4>(v, cnt, hi + row * Kp, lo + row * Kp, e + row, C, Kp); return; }
     int32_t* y = Y + row * C;
@@ -456,38 +608,30 @@ __global__ void gn_apply_roww_k(const int32_t* __restrict__ X, size_t M, int T, 
     for (int j = 0; j < R4; ++j) if (j < cnt) *reinterpret_cast<int4*>(y + (lane + 32 * j) * 4) = make_int4(v[4 * j], v[4 * j + 1], v[4 * j + 2], v[4 * j + 3]);
     m = warp_umax(m);
     if (lane == 0) pm[row] = m;
-
 #else
-
-    __shared__ GnStat sgs[8][32]; __shared__ unsigned long long sinv[8][32];
-    const int lane = threadIdx.x & 31; const int wrow = threadIdx.x >> 5; const size_t row = size_t(blockIdx.x) * 8 + wrow;
-    const int b = int(row / T); const int cg = C / groups; const float icg = 1.0f / float(cg);
-    if (row < M) { sgs[wrow][lane] = gs[b * groups + lane]; sinv[wrow][lane] = ~0ull / (unsigned long long)(2 * sgs[wrow][lane].sd); }
-    __syncwarp();
-    if (row >= M) return;
-    const int32_t* x = X + row * C; const int C4 = C >> 2;
-    int v[4 * R4]; int cnt = 0; u32 m = 0;
     for (int c4 = lane; c4 < C4; c4 += 32, ++cnt) {
         const int c = c4 * 4;
         const int4 t = *reinterpret_cast<const int4*>(x + c), gg = *reinterpret_cast<const int4*>(g + c), bb = *reinterpret_cast<const int4*>(beta + c);
         const int xv[4] = {t.x, t.y, t.z, t.w}, gv[4] = {gg.x, gg.y, gg.z, gg.w}, bv[4] = {bb.x, bb.y, bb.z, bb.w};
+        int y0v[4];
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int gi = int((float(c + k) + 0.5f) * icg); const GnStat& st = sgs[wrow][gi];
-            i64 d = i64(xv[k]) - st.mean;
-            i64 yy = floor_div_i(d * (1LL << (24 - st.e)) * 2 + st.sd, 2 * st.sd, sinv[wrow][gi]);
+            const int gi = int((float(c + k) + 0.5f) * icg);
+            const i64 mean = smean[sidx][gi], sd = ssd[sidx][gi];
+            i64 d = i64(xv[k]) - mean;
+            i64 yy = floor_div_i(d * (1LL << (25 - se[sidx][gi])) + sd, 2 * sd, sinv[sidx][gi]);
             i64 y = sat32(rshr(yy * gv[k], 16) + bv[k]);
-            if (Y0) Y0[row * C + c + k] = int(y);
+            y0v[k] = int(y);
             if (Lsig) y = sat32(rshr(y * lut16i(y, Lsig), 16));
             v[4 * cnt + k] = int(y); m = max(m, iabs32(int(y)));
         }
+        if (Y0) *reinterpret_cast<int4*>(Y0 + row * C + c) = make_int4(y0v[0], y0v[1], y0v[2], y0v[3]);
     }
     if (hi) { quant_row_out_w4<R4>(v, cnt, hi + row * Kp, lo + row * Kp, e + row, C, Kp); return; }
     int32_t* y = Y + row * C;
     for (int j = 0; j < cnt; ++j) *reinterpret_cast<int4*>(y + (lane + 32 * j) * 4) = make_int4(v[4 * j], v[4 * j + 1], v[4 * j + 2], v[4 * j + 3]);
     m = warp_umax(m);
     if (lane == 0) pm[row] = m;
-
 #endif
 }
 template <int R4>
@@ -559,6 +703,34 @@ __global__ void concat_k(const int32_t* __restrict__ A, int Ca, const int32_t* _
         __syncthreads();
         gnacc_flush(acc, gs, int((size_t(blockIdx.x) * blockDim.x / Co) / T));
     }
+}
+__global__ void concat_vec4_k(const int32_t* __restrict__ A, int Ca4, const int32_t* __restrict__ Bm, int Cb4, int rows, int32_t* __restrict__ out) {
+    const int Co4 = Ca4 + Cb4;
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= size_t(rows) * Co4) return;
+    const size_t r = i / Co4;
+    const int c4 = int(i - r * Co4);
+    const int4 v = c4 < Ca4 ? reinterpret_cast<const int4*>(A)[r * Ca4 + c4]
+                            : reinterpret_cast<const int4*>(Bm)[r * Cb4 + (c4 - Ca4)];
+    reinterpret_cast<int4*>(out)[i] = v;
+}
+__global__ void upsample2_vec4_k(const int32_t* __restrict__ X, int B, int H, int W, int C4, int32_t* __restrict__ out) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tot = size_t(B) * H * W * C4;
+    if (i >= tot) return;
+    const int c4 = int(i % C4);
+    size_t p = i / C4;
+    const int x = int(p % W); p /= W;
+    const int y = int(p % H);
+    const int b = int(p / H);
+    const int4 v = reinterpret_cast<const int4*>(X)[i];
+    int4* o4 = reinterpret_cast<int4*>(out);
+    const size_t rowStride = size_t(2 * W) * C4;
+    const size_t base = (size_t(b) * (2 * H) + (2 * y)) * rowStride + size_t(2 * x) * C4 + c4;
+    o4[base] = v;
+    o4[base + C4] = v;
+    o4[base + rowStride] = v;
+    o4[base + rowStride + C4] = v;
 }
 __global__ void upsample2_k(const int32_t* __restrict__ X, int B, int H, int W, int C, int32_t* __restrict__ out) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; size_t tot = size_t(B) * 4 * H * W * C; if (i >= tot) return;
@@ -748,15 +920,45 @@ void k_im2col3(cudaStream_t st, const int32_t* X, const uint32_t* pm, int B, int
     im2col3_k<<<rows, NT, 0, st>>>(X, pm, B, H, W, C, stride, hi, lo, e, Kp, Ho, Wo);
     if (Mp > rows) { cudaMemsetAsync(hi + size_t(rows) * Kp, 0, size_t(Mp - rows) * Kp, st); cudaMemsetAsync(lo + size_t(rows) * Kp, 0x80, size_t(Mp - rows) * Kp, st); }
 }
+static bool gnVecConfig(int B, int T, int C, int groups, int& vec, int& bdim, int& chBlocks, int& splits) {
+    if (groups != 32 || (C & 63) != 0) return false;
+    vec = ((C & 127) == 0) ? 4 : 2;
+    const int cv = C / vec;
+    if (cv % 320 == 0) { bdim = 320; chBlocks = cv / 320; }
+    else if (cv % 160 == 0) { bdim = 160; chBlocks = cv / 160; }
+    else if (cv % 256 == 0) { bdim = 256; chBlocks = cv / 256; }
+    else if (cv % 128 == 0) { bdim = 128; chBlocks = cv / 128; }
+    else if (cv % 64 == 0)  { bdim = 64;  chBlocks = cv / 64;  }
+    else return false;
+    const int perRow = B * chBlocks;
+    const int maxSplits = T >= 8 ? (T / 8) : 1;
+    const int wantSplits = (320 + perRow - 1) / perRow;
+    const int s0 = maxSplits < wantSplits ? maxSplits : wantSplits;
+    splits = s0 > 1 ? s0 : 1;
+    return true;
+}
 void k_gn_stats1(cudaStream_t st, const int32_t* X, int B, int T, int C, int groups, GnStat* gs) {
     int cnt = B * groups; gn_init_k<<<gridFor(cnt), NT, 0, st>>>(gs, cnt);
-    int splits = T >= 1024 ? 8 : (T >= 256 ? 4 : 1);
-    gn_stats1_k<<<dim3(groups, B, splits), NT, 0, st>>>(X, T, C, groups, gs);
+    int vec = 0, bdim = 0, chBlocks = 0, splits = 0;
+    if (gnVecConfig(B, T, C, groups, vec, bdim, chBlocks, splits)) {
+        if (vec == 4) gn_stats1_vec_k<4><<<dim3(splits, B, chBlocks), bdim, 0, st>>>(X, T, C, gs);
+        else          gn_stats1_vec_k<2><<<dim3(splits, B, chBlocks), bdim, 0, st>>>(X, T, C, gs);
+    } else {
+        int sp = T >= 1024 ? 8 : (T >= 256 ? 4 : 1);
+        gn_stats1_k<<<dim3(groups, B, sp), NT, 0, st>>>(X, T, C, groups, gs);
+    }
     gn_fin1_k<<<gridFor(cnt), NT, 0, st>>>(gs, cnt, i64(T) * (C / groups));
 }
 void k_gn_stats2(cudaStream_t st, const int32_t* X, int B, int T, int C, int groups, i64 den, GnStat* gs) {
-    int cnt = B * groups; int splits = T >= 1024 ? 8 : (T >= 256 ? 4 : 1);
-    gn_stats2_k<<<dim3(groups, B, splits), NT, 0, st>>>(X, T, C, groups, gs);
+    int cnt = B * groups;
+    int vec = 0, bdim = 0, chBlocks = 0, splits = 0;
+    if (gnVecConfig(B, T, C, groups, vec, bdim, chBlocks, splits)) {
+        if (vec == 4) gn_stats2_vec_k<4><<<dim3(splits, B, chBlocks), bdim, 0, st>>>(X, T, C, gs);
+        else          gn_stats2_vec_k<2><<<dim3(splits, B, chBlocks), bdim, 0, st>>>(X, T, C, gs);
+    } else {
+        int sp = T >= 1024 ? 8 : (T >= 256 ? 4 : 1);
+        gn_stats2_k<<<dim3(groups, B, sp), NT, 0, st>>>(X, T, C, groups, gs);
+    }
     gn_fin2_k<<<gridFor(cnt), NT, 0, st>>>(gs, cnt, i64(T) * (C / groups), den);
 }
 void k_gn_apply(cudaStream_t st, const int32_t* X, int B, int T, int C, int groups, const GnStat* gs, const i64* g, const i64* beta, int32_t* Y) {
@@ -773,9 +975,13 @@ void k_add(cudaStream_t st, int32_t* X, const int32_t* Y, size_t n) { add_k<<<gr
 void k_concat(cudaStream_t st, const int32_t* A, int Ca, const int32_t* B, int Cb, int rows, int32_t* out, GnStat* gs, int T) {
     const int Co = Ca + Cb;
     if (gs) { if (Co % 32 || (size_t(T) * Co) % NT) throw std::runtime_error("concat GN stats: shape"); concat_k<true><<<gridFor(size_t(rows) * Co), NT, 0, st>>>(A, Ca, B, Cb, rows, out, gs, T); }
+    else if ((Ca & 3) == 0 && (Cb & 3) == 0) concat_vec4_k<<<gridFor(size_t(rows) * (Co >> 2)), NT, 0, st>>>(A, Ca >> 2, B, Cb >> 2, rows, out);
     else concat_k<false><<<gridFor(size_t(rows) * Co), NT, 0, st>>>(A, Ca, B, Cb, rows, out, nullptr, 0);
 }
-void k_upsample2(cudaStream_t st, const int32_t* X, int B, int H, int W, int C, int32_t* out) { upsample2_k<<<gridFor(size_t(B) * 4 * H * W * C), NT, 0, st>>>(X, B, H, W, C, out); }
+void k_upsample2(cudaStream_t st, const int32_t* X, int B, int H, int W, int C, int32_t* out) {
+    if ((C & 3) == 0) upsample2_vec4_k<<<gridFor(size_t(B) * H * W * (C >> 2)), NT, 0, st>>>(X, B, H, W, C >> 2, out);
+    else upsample2_k<<<gridFor(size_t(B) * 4 * H * W * C), NT, 0, st>>>(X, B, H, W, C, out);
+}
 void k_noise(cudaStream_t st, const uint8_t* seeds, int B, const i64* gauss, i64 cin, int32_t* n, int32_t* x) { noise_k<<<dim3(2, B), NT, 0, st>>>(seeds, gauss, cin, n, x); }
 void k_finalize(cudaStream_t st, const int32_t* n, const int32_t* eps, int B, i64 sig, uint8_t* out) { finalize_k<<<gridFor(size_t(B) * 16384), NT, 0, st>>>(n, eps, B, sig, out); }
 void k_text_embed(cudaStream_t st, const int32_t* ids, int T, int rowsPad, const int8_t* tw, const i64* tm, const i64* ts, const i64* pos, int D, int32_t* X) {

@@ -298,7 +298,7 @@ __global__ void __launch_bounds__(NTHR, C::MINB) gemm_hl_k(const ASrc A, int Mre
                 } else {
                     const i64 ge = sat32(rshr(i64(y1) * lut16i(y1, Lphi), 16));
                     const int v = int(sat32(rshr(i64(y0) * ge, 16)));
-                    if (E.Ya) { const size_t o = size_t(r) * ldy + (n >> 1); E.Ya[o] = y0; E.Yg[o] = y1; E.Yge[o] = int(ge); }
+                    if (E.Ya) { const size_t o = size_t(r) * ldy + (n >> 1); E.Ya[o] = y0; E.Yg[o] = y1; if (E.Yge) E.Yge[o] = int(ge); }
                     Y[size_t(r) * ldy + (n >> 1)] = v;
                     if (E.rowmax) { const uint32_t m = uint32_t(v < 0 ? -i64(v) : v); if (h) mx1 = max(mx1, m); else mx0 = max(mx0, m); }
                 }

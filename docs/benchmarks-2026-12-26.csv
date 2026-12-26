@@ -1,0 +1,11 @@
+gpu,architecture,power_limit_w,v030_inf_s,v031_inf_s,gain_percent,v031_power_w,v031_inf_s_per_100w,batch,lanes
+GeForce RTX 5090,Blackwell (SM 120),600,83.28,110.91,33.2,599,18.52,4,2
+GeForce RTX 5080 (card 1),Blackwell (SM 120),360,52.10,62.09,19.2,359,17.30,4,2
+GeForce RTX 5080 (card 2),Blackwell (SM 120),360,49.34,59.03,19.6,359,16.44,4,2
+GeForce RTX 5070 Ti,Blackwell (SM 120),300,44.73,52.38,17.1,299,17.52,4,2
+A100 80GB PCIe,Ampere (SM 80),300,35.36,42.80,21.1,294,14.56,4,2
+GeForce RTX 4070 Ti SUPER,Ada (SM 89),285,36.46,41.31,13.3,283,14.60,4,2
+GeForce RTX 5060 Ti,Blackwell (SM 120),180,24.04,26.73,11.2,179,14.94,4,2
+GeForce RTX 3070 (card 1),Ampere (SM 86),240,19.91,21.44,7.6,238,9.01,4,2
+GeForce RTX 3070 (card 2),Ampere (SM 86),240,19.77,21.34,7.9,238,8.96,4,2
+GeForce RTX 3060 Ti,Ampere (SM 86),240,17.02,18.10,6.4,204,8.89,4,2

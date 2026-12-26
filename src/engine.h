@@ -56,7 +56,7 @@ struct AttnKV {   // quantised key/value operands of one attention call
     int Tk = 0, Tkp = 0;
 };
 
-struct EngineConfig { int batch = 4; bool fusedAttention = true; int customGemmMaxK = 1536; /* gemm_hl for Kp <= this (0 = always cuBLASLt); deep-K convs stay on cuBLASLt (measured faster) */ bool fusedLoader = true; /* quantise A inside the GEMM (int32 + rowmax, implicit im2col) */ bool gnFuse = false; /* producer-side GroupNorm stats (measured slower: smem atomics in the epilogue) */ size_t arenaBytes = 0; size_t scoreBytes = 256u << 20; int gemmWorkspace = 32 << 20; bool graph = true;
+struct EngineConfig { int batch = 4; bool fusedAttention = true; int customGemmMaxK = -1; /* gemm_hl for Kp <= this (0 = always cuBLASLt); -1 = by architecture, see the constructor */ bool fusedLoader = true; /* quantise A inside the GEMM (int32 + rowmax, implicit im2col) */ bool gnFuse = false; /* producer-side GroupNorm stats (measured slower: smem atomics in the epilogue) */ size_t arenaBytes = 0; size_t scoreBytes = 256u << 20; int gemmWorkspace = 32 << 20; bool graph = true;
     const VirGraph* leafGraph = nullptr;   /* Fork-M: hash every VIR node output into leaf digests (the graph gives node order, dims and leaf ranges) */ };
 
 class Engine {
@@ -75,7 +75,7 @@ public:
     bool leafMode() const { return lg_ != nullptr; }
     size_t leafCount() const { return lg_ ? lg_->leafCount() : 0; }
     size_t leafBytes() const { return leafCount() * 32; }      // per sample
-    size_t arenaPeak() const { return arena_.peak; }
+    size_t arenaPeak() const { return arena_.peak + scratch_[0].peak + scratch_[1].peak; }
     cudaStream_t stream() const { return st_; }
     double lastMs = 0;
     /** Compare the fused attention against the cuBLASLt path on random data; returns mismatching elements. */
@@ -94,11 +94,24 @@ private:
     std::vector<int> promptTokens_; bool havePrompt_ = false;
     // ---- Fork-M leaf mode
     const VirGraph* lg_ = nullptr; size_t cur_ = 0; bool teHash_ = false; int curSlot_ = 0;
-    uint8_t* promptSubs_ = nullptr; uint8_t* subsS_[2] = {nullptr, nullptr}; uint8_t* leavesS_[2] = {nullptr, nullptr}; uint8_t* hLeavesS_[2] = {nullptr, nullptr};
+    uint8_t* promptSubs_ = nullptr; uint8_t* dPromptLeaves_ = nullptr;
+    uint8_t* subsS_[2] = {nullptr, nullptr}; uint8_t* leavesS_[2] = {nullptr, nullptr}; uint8_t* hLeavesS_[2] = {nullptr, nullptr};
     LeafMeta* dMeta_ = nullptr; uint32_t promptLeaves_ = 0; size_t subsStride_ = 0, leavesStride_ = 0;
-    std::map<std::string, std::pair<int32_t*, int32_t*>> crossInt_;   // per block: int32 to_k / to_v outputs [77, C] (hashed every forward)
+    // prompt-constant cross-attention K/V leaf cache (32 UNet nodes -> 44 leaves, computed once in setPrompt)
+    bool crossCached_ = false;
+    std::vector<uint32_t> crossNodeIds_;
+    uint32_t nCrossLeaves_ = 0;
+    LeafMeta* dCrossMeta_ = nullptr; uint32_t* dCrossLeafIdx_ = nullptr;
+    uint8_t* dCrossSubs_ = nullptr; uint8_t* dCrossLeaves_ = nullptr;
+    std::map<std::string, std::pair<int32_t*, int32_t*>> crossInt_;   // fallback only if crossCached_ is false
     std::vector<LeafJob> pending_;                                    // node outputs recorded but not yet hashed (batched into one launch)
     cudaStream_t hst_ = nullptr; cudaEvent_t evFork_ = nullptr, evJoin_ = nullptr; bool pendingJoin_ = false;   // hashing runs on hst_, overlapping the compute on st_
+    // ping-pong scratch arenas for overlap between UNet blocks and leaf hashing (when arena is large enough)
+    Arena scratch_[2]; bool usePingPong_ = false, inScratch_ = false, scAccum_ = false;
+    cudaEvent_t evJoinS_[2] = {nullptr, nullptr}; bool pendJoinS_[2] = {false, false};
+    int scSlot_ = 0, curScSlot_ = 0;
+    void enterScratch(size_t estBytes = 0);
+    void exitScratch(bool forceFlush = false);
     /** Launch the pending sub-digest jobs on the hash stream (forked from st_ at this point). */
     void flushLeaves();
     /** st_ waits for every launched hash job. Required before a hashed buffer is overwritten or its arena region released. */
@@ -107,6 +120,7 @@ private:
     /** Record node output `d` (sample b at d + b*sampleStride; VIR logical [R, Cc] with element (r,c) at d[r*ldr + c*ldc]) as VIR node cur_ (checked: op, dims). */
     void hashNode(uint16_t op, std::vector<uint32_t> dims, const int32_t* d, size_t sampleStride, size_t ldr, size_t ldc, int B);
     void hashTC(uint16_t op, int T, int C, const int32_t* d, int B, int ldRow, size_t sampleStride) { hashNode(op, {uint32_t(T), uint32_t(C)}, d, sampleStride, size_t(ldRow), 1, B); }   // VIR [T,C] stored row-major (ldRow >= C)
+    void hashTCPairLut(uint16_t op1, uint16_t op2, int T, int C, const int32_t* d, const int32_t* lut, int B, int ldRow, size_t sampleStride);   // raw + LUT activation in one twin-warp launch
     void hashCHW(uint16_t op, int C, int H, int W, const int32_t* d, int B, size_t sampleStride) { hashNode(op, {uint32_t(C), uint32_t(H), uint32_t(W)}, d, sampleStride, 1, size_t(C), B); }   // VIR [C,H,W] stored as [H*W, C]
     int32_t* side(size_t n) { return lg_ ? (int32_t*)arena_.alloc(n * 4) : nullptr; }   // side-output buffer (leaf mode only)
     void ensureLeafBuffers(int slot);

@@ -77,9 +77,19 @@ inline size_t leafCountOf(size_t values) { size_t n = (values + 65535) / 65536; 
  */
 void k_leaf_subs(cudaStream_t st, const int32_t* src, size_t sampleStride, int B, size_t R, size_t Cc, size_t ldr, size_t ldc,
                  uint32_t node, uint32_t leaf0, uint32_t leaves, uint8_t* subs, size_t subsStride);
-/** Batched form: several node outputs in one launch (fills the GPU: a single node has too few sub-chunks to hide the SHA latency). */
-struct LeafJob { const int32_t* src; unsigned long long sampleStride; unsigned R, Cc; unsigned long long ldr, ldc; unsigned node, leaf0, totalSubs, subBase; };
-constexpr int LEAF_JOBS_MAX = 24;
+/** Batched form: several node outputs in one launch (fills the GPU: a single node has too few sub-chunks to hide the SHA latency).
+ *  Optional `lut != nullptr`: hashes BOTH raw `src` into (node, leaf0) AND `sat32(rshr(src * lut16i(src, lut), 16))` into (node2, leaf0_2)
+ *  from a single DRAM read (shared in smem between twin warps). */
+struct LeafJob {
+    const int32_t* src;
+    const int32_t* lut;
+    uint32_t sampleStride;
+    uint32_t R, Cc;
+    uint32_t ldr, ldc;
+    uint32_t node, leaf0, totalSubs, subBase;
+    uint32_t node2, leaf0_2;
+};
+constexpr int LEAF_JOBS_MAX = 48;
 struct LeafJobs { LeafJob j[LEAF_JOBS_MAX]; int n = 0; unsigned threadsPerSample = 0; };
 /** totalSubs of a node output with `count` values and `leaves` leaves. */
 inline unsigned leafTotalSubs(size_t count, unsigned leaves) { size_t lastVals = count - size_t(leaves - 1) * 65536; unsigned lastSubs = lastVals == 0 ? 1u : unsigned((lastVals * 4 + 4095) / 4096); return (leaves - 1) * 64 + lastSubs; }
@@ -90,6 +100,11 @@ void k_leaf_subs_multi(cudaStream_t st, const LeafJobs& jobs, int B, uint8_t* su
  */
 void k_leaf_digests(cudaStream_t st, int B, size_t nLeaves, const LeafMeta* meta, const uint8_t* subs, size_t subsStride,
                     const uint8_t* promptSubs, uint32_t promptLeaves, uint8_t* leaves, size_t leavesStride);
+/** Fast UNet leaf digests: copies precomputed promptLeaves (0..promptLeaves-1), hashes remaining UNet leaves, and scatters precomputed cross-attention K/V leaves. */
+void k_leaf_digests_cached(cudaStream_t st, int B, size_t nLeaves, const LeafMeta* meta, const uint8_t* subs, size_t subsStride,
+                           const uint8_t* promptLeavesBuf, uint32_t promptLeaves,
+                           const uint8_t* crossLeavesBuf, const uint32_t* crossLeafIdx, uint32_t nCrossLeaves,
+                           uint8_t* leaves, size_t leavesStride);
 
 /** Host: R = TaggedHash("POI/leaves")(leaves); hashPoI = TaggedHash("POI/out5")(seed || x0 || R). */
 std::array<uint8_t, 32> leavesCommitment(const uint8_t* leaves, size_t nLeaves);

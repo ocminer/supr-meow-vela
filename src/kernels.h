@@ -6,7 +6,7 @@
 
 namespace meow {
 typedef int64_t i64; typedef unsigned int u32;
-struct GnStat { i64 sum; int mn, mx; i64 mean; int e; i64 ss; i64 sd; };
+struct GnStat { i64 sum; int mn, mx; i64 mean; int e; i64 ss; i64 sd; unsigned long long inv; };
 
 // Per-row power-of-two quantisation of X[M, K] (ld ldx) into hi/lo int8 [Mp, Kp] + e[M]. Pads cols [K,Kp) with value 0 = (0,-128).
 void k_quant_rows(cudaStream_t st, const int32_t* X, int M, int K, int ldx, int8_t* hi, int8_t* lo, int32_t* e, int Kp);

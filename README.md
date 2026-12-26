@@ -35,12 +35,12 @@ Third-party components and models keep their own licenses.
 > Linux build runs on **Ubuntu 20.04 up to the latest release** (glibc 2.31+, OpenSSL built in), and the model
 > downloads automatically from suprnova.cc or Hugging Face.
 >
-> **Update to 0.3.0 before Vela mainnet height 15,000 (Fork-M).** Older versions stop finding valid shares at
-> that block. 0.3.0 is Linux only for now (HiveOS, MMPOS, SMOS, Docker); the Windows build follows.
+> **Update to 0.3.1.** 0.3.0 fell back to about 1 inf/s on every card we tested unless it was started with
+> `--mem 2048`. 0.3.1 needs no such setting, is faster, and is ready for the inference gateway fork at block 22,400.
 
-* `supr-meow-vela-0.3.0.tar.gz` — Linux x86-64 + bundled CUDA 13 runtime and the Fork-M engine library. One tarball serves **HiveOS** (`h-run.sh`), **MMPOS** (`mmpos-run.sh`) and **SMOS** (`smos-run.sh`) — extracts into `supr-meow-vela/`. For HiveOS use the [custom-miner setup instructions](docs/hiveos.md); for MMPOS/SMOS set `POOL_URL` and `WALLET` for the matching launcher. The models download automatically if they are not cached.
-* `supr-meow-vela-0.1.11-windows-x86_64.zip` (release v0.1.11) — native **Windows** x64 build (no WSL/Docker). **Not Fork-M ready: it works only until height 15,000.** A Windows build of 0.3.0 follows. Edit `start.cmd` with your wallet and run it; the model downloads on first start. No TLS on Windows — use the plain-TCP port.
-* `sd-turbo-int.poisd` — the model (~1.2 GB), plus `SHA256SUMS`.
+* `supr-meow-vela-0.3.1.tar.gz` — Linux x86-64 + bundled CUDA 13 runtime and the Fork-M engine library. One tarball serves **HiveOS** (`h-run.sh`), **MMPOS** (`mmpos-run.sh`) and **SMOS** (`smos-run.sh`) — extracts into `supr-meow-vela/`. For HiveOS use the [custom-miner setup instructions](docs/hiveos.md); for MMPOS/SMOS set `POOL_URL` and `WALLET` for the matching launcher. The models download automatically if they are not cached.
+* `supr-meow-vela-0.3.1-windows-x86_64.zip` — native **Windows** x64 build (no WSL/Docker). Edit `start.cmd` with your wallet and run it; both model files download on first start. No TLS on Windows — use the plain-TCP port.
+* `sd-turbo-int.poisd` and `sd-turbo-int.vir` — the two model files (~1.2 GB each); the launchers download them.
 
 The model's primary URL is `https://vela.suprnova.cc/dl/sd-turbo-int.poisd`;
 `https://www.suprnova.cc/dl/sd-turbo-int.poisd` and
@@ -61,7 +61,7 @@ can override the expected checksum for an explicitly selected model.
 
 ## HiveOS
 
-Use the **versioned** `supr-meow-vela-0.3.0.tar.gz` installation URL and the custom miner name **`supr-meow-vela`**. See [flight sheet fields, upgrade steps and troubleshooting](docs/hiveos.md). From 0.1.10 the model cache is `/hive/models/supr-meow-vela`, outside the configuration partition.
+Use the **versioned** `supr-meow-vela-0.3.1.tar.gz` installation URL and the custom miner name **`supr-meow-vela`**. See [flight sheet fields, upgrade steps and troubleshooting](docs/hiveos.md). From 0.1.10 the model cache is `/hive/models/supr-meow-vela`, outside the configuration partition.
 
 ## Fork-M / zkml-lite at height 15,000 (version 0.3.0)
 
@@ -71,8 +71,7 @@ commitment `R` and `hashPoI = POI/out5(seed || x0 || R)`; blocks additionally ca
 handles the switch by itself: on the first job with `poi_version ≥ 3` every lane changes to the
 **leaf-exact fast engine** — the same fused integer kernels, now also writing the intermediates the fusion
 skipped, with all node outputs hashed on the GPU while the inference runs. It is bit-identical to the node
-engine (checked at start-up against `libvelapoi`, shipped in `lib/`) and runs at roughly 60 % of the v2
-attempt rate. It needs the second model file **`sd-turbo-int.vir`** (1.2 GB, SHA-256
+engine (checked at every start on your card). It needs the second model file **`sd-turbo-int.vir`** (1.2 GB, SHA-256
 `80c548386b613378cd6377319e28c38e8881487551ea6606611ed189381ddf17`, <https://vela.suprnova.cc/dl/sd-turbo-int.vir>),
 which the launchers download next to the v2 model; manual starts pass `--vir FILE` (default
 `./sd-turbo-int.vir`). Before height 15,000 nothing changes. See [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md).
@@ -84,15 +83,30 @@ which the launchers download next to the v2 model; manual starts pass `--vir FIL
 ./supr-meow-vela --bench 20 --batch 8     # throughput
 ./supr-meow-vela --verify-server --port 9010 --mem 1024 --batch 1 --vir sd-turbo-int.vir   # pool verifier: POST /verify (v2 + v4), POST /prove, GET /health
 ```
-Versions 0.1.6 to 0.1.8 (same kernels) measured **152.04 inf/s on RTX 5090** (600 W cap) at batch 4 × 2 lanes: **+9.6%** over 0.1.5 with matched settings (138.78 inf/s). Outputs are bit-identical to the reference; the test vector and attention/normalization checks also pass on CMP 170HX (SM 80) and RTX 3070 (SM 86). Results depend on clocks, power limits and cooling.
+`--mem` is not needed: the miner plans its memory per card.
 
-Version **0.1.9** measured **28.47 inf/s on RTX 3070**
-at a 220 W cap, **+13.1%** over the published 0.1.8 build with matched settings.
-The [fleet benchmark sheet](docs/benchmarks-2026-10-27.md) and
-[CSV spreadsheet](docs/benchmarks-2026-10-27.csv) list GPU architecture, measured
-power draw, throughput and efficiency. See [0.1.9 release notes](RELEASE-v0.1.9.md).
+## Performance (0.3.1)
 
-Package **0.1.11** fixes HiveOS launcher compatibility with older curl and displays the installed package version in Hive. It repackages the unchanged **0.1.10 binaries**; the miner banner still shows 0.1.10. The benchmark table above records the earlier measurements, not a new performance claim.
+| GPU | 0.3.0 (inf/s) | **0.3.1 (inf/s)** | Gain | GPU power (W) | inf/s per 100 W |
+|---|---:|---:|---:|---:|---:|
+| GeForce RTX 5090 | 83.3 | **110.9** | +33 % | 599 | 18.5 |
+| GeForce RTX 5080 (card 1) | 52.1 | **62.1** | +19 % | 359 | 17.3 |
+| GeForce RTX 5080 (card 2) | 49.3 | **59.0** | +20 % | 359 | 16.4 |
+| GeForce RTX 5070 Ti | 44.7 | **52.4** | +17 % | 299 | 17.5 |
+| A100 80GB PCIe | 35.4 | **42.8** | +21 % | 294 | 14.6 |
+| GeForce RTX 4070 Ti SUPER | 36.5 | **41.3** | +13 % | 283 | 14.6 |
+| GeForce RTX 5060 Ti | 24.0 | **26.7** | +11 % | 179 | 14.9 |
+| GeForce RTX 3070 (card 1) | 19.9 | **21.4** | +8 % | 238 | 9.0 |
+| GeForce RTX 3070 (card 2) | 19.8 | **21.3** | +8 % | 238 | 9.0 |
+| GeForce RTX 3060 Ti | 17.0 | **18.1** | +6 % | 204 | 8.9 |
+
+Measured on 26 December 2026 while mining on vela.suprnova.cc, with the Linux release binaries of both versions on
+the same cards, stock clocks and stock power limits, batch 4 and 2 lanes. Every card ran 0.3.0, 0.3.1, 0.3.1, 0.3.0
+in turn; each figure is the mean of two runs of two minutes after the start-up phase (RTX 5090: one run of 0.3.0).
+0.3.0 ran with `--mem 2048`,
+which it needs to reach its full speed. In the 0.3.1 runs the pool accepted 74 shares, rejected 0 and counted 0 as stale.
+[Benchmark sheet](docs/benchmarks-2026-12-26.md) and [CSV](docs/benchmarks-2026-12-26.csv). Rates of versions before
+0.3.0 ([October 2026](docs/benchmarks-2026-10-27.md)) are from before block 15,000, when a share needed less work.
 
 ## Monitoring
 
