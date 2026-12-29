@@ -20,6 +20,9 @@ jobs:
           python3 tests/hiveos_integration.py
           python3 tests/hiveos_model_download.py
   windows:
+    # RECIPE ONLY: this job never runs on a GitHub machine. Windows packages are built on our own Windows
+    # build machine, which fetches the release tag and runs the steps below in order.
+    if: ${{ false }}
     runs-on: windows-2022
     timeout-minutes: 240
     steps:
